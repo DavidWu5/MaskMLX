@@ -1,0 +1,104 @@
+# Python environments, dependencies and caches
+/.venv/
+/.bootstrap/
+/sam3-src/
+/venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+/build/
+/dist/
+
+# Generated local configuration and native executables
+/MaskMLX.lrplugin/Root.lua
+/quickkey
+/lifecycle
+*.dSYM/
+
+# Runtime data, private research and recovery backups
+/run/
+/research/
+/demo/
+/backups/
+/logs/
+/models/
+/weights/
+/checkpoints/
+*.log
+*.pid
+*.pre-*
+*.bak
+*.tmp
+
+# Lightroom catalogs, previews and metadata
+*.lrcat
+*.lrcat-*
+*.lrcat-data
+*.lrdata/
+*.lrprev
+*.[aA][cC][rR]
+*.[xX][mM][pP]
+
+# Camera RAW files
+*.[aA][rR][wW]
+*.[cC][rR][23]
+*.[nN][eE][fF]
+*.[nN][rR][wW]
+*.[rR][aA][fF]
+*.[oO][rR][fF]
+*.[rR][wW]2
+*.[pP][eE][fF]
+*.[sS][rR][wW]
+*.[rR][wW][lL]
+*.[iI][iI][qQ]
+*.3[fF][rR]
+*.[fF][fF][fF]
+*.[mM][oO][sS]
+*.[mM][rR][wW]
+*.[eE][rR][fF]
+*.[kK][dD][cC]
+*.[dD][cC][rR]
+*.[rR][aA][wW]
+*.[dD][nN][gG]
+
+# Private image files; explicitly approved documentation assets only
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[hH][eE][iI][cC]
+*.[pP][sS][dD]
+!/docs/assets/**/*.png
+!/docs/assets/**/*.jpg
+!/docs/assets/**/*.jpeg
+
+# Model weights
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.onnx
+*.gguf
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.credentials/
+
+# macOS and editor files
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
