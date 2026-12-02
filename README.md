@@ -10,6 +10,16 @@ MaskMLX brings text-prompt masking to Adobe Lightroom Classic on Apple Silicon. 
 
 All inference runs locally on the Mac's GPU, without sending photographs to an external inference service.
 
+## Example
+
+**Prompt:** `people in foreground`
+
+| Original | SAM 3 (Fast) | ViTMatte (HD) |
+| --- | --- | --- |
+| ![Original photograph](docs/assets/people-original.jpg) | ![Initial SAM 3 mask](docs/assets/people-sam3.jpg) | ![Refined HD mask](docs/assets/people-hd.jpg) |
+
+Red overlays visualize the actual generated masks on the same image. HD refines the boundaries while retaining the original segmentation as a guide.
+
 ## Installation
 
 Requires an Apple Silicon Mac, Lightroom Classic, Homebrew and Xcode Command Line Tools.
