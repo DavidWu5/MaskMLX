@@ -5,7 +5,7 @@ MaskMLX brings text-prompt masking to Adobe Lightroom Classic on Apple Silicon. 
 ## How it works
 
 1. **Segmentation:** SAM 3, running on MLX, identifies the regions matching the text prompt. Multiple regions can be combined or excluded using compound prompts.
-2. **Edge refinement:** In HD mode, ViTMatte refines uncertain boundaries using full-resolution image tiles. An adaptive trimap uses segmentation confidence, local object size and image detail to preserve solid surfaces while recovering fine edges.
+2. **Edge refinement:** In HD mode, ViTMatte refines uncertain boundaries using full-resolution image tiles. An adaptive trimap uses segmentation confidence, local object size and image detail to preserve solid surfaces while recovering fine edges. HD mode is particularly useful for fine details such as individual hair strands, fur, intricate clothing edges and thin structures.
 3. **Lightroom integration:** MaskMLX encodes the mask into Lightroom's native mask metadata using lossless JPEG XL, then reloads it as an editable mask. Existing adjustments are preserved, and the original image pixels are not rewritten.
 
 All inference runs locally on the Mac's GPU, without sending photographs to an external inference service.
