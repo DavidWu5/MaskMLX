@@ -20,6 +20,18 @@ All inference runs locally on the Mac's GPU, without sending photographs to an e
 
 Red overlays visualize the actual generated masks on the same image. HD refines the boundaries while retaining the original segmentation as a guide.
 
+## Performance
+
+Test system: Apple M3 Pro (12-core CPU, 36 GB unified memory).
+
+| Selection | Image resolution | HD tiles | HD refinement time |
+| --- | ---: | ---: | ---: |
+| Face | 25.6 MP | 5 | 1.79 s |
+| Portrait background | 25.6 MP | 14 | 3.33 s |
+| People in foreground | 39.8 MP | 28 | 7.07 s |
+
+These are individual measured runs of tiled ViTMatte Small (MLX FP16) refinement, not end-to-end mask generation times. Model loading, image decoding, SAM 3 segmentation, trimap construction, mask encoding and Lightroom metadata reloading are excluded. Performance varies with hardware, image resolution and boundary complexity. Repeated prompts on the same image reuse its SAM 3 image embedding. Controlled end-to-end benchmarks are pending.
+
 ## Installation
 
 Requires an Apple Silicon Mac, Lightroom Classic, Homebrew and Xcode Command Line Tools.
