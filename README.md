@@ -4,11 +4,30 @@ MaskMLX brings text-prompt masking to Adobe Lightroom Classic on Apple Silicon. 
 
 ## How it works
 
-1. **Segmentation:** SAM 3, running on MLX, identifies the regions matching the text prompt. Multiple regions can be combined or excluded using compound prompts.
+1. **Segmentation:** SAM 3, running on MLX, identifies the regions matching the text prompt. Multiple regions can be combined or excluded using compound prompts. In HD mode, adaptive local segmentation reruns the same requested concepts on overlapping, higher-resolution image crops before matting. Crop locations are chosen from the global mask boundaries and membership uncertainty, not subject names. Local predictions must overlap the original selection; confidence and crop-edge weighting govern fusion.
 2. **Edge refinement:** In HD mode, ViTMatte refines uncertain boundaries using full-resolution image tiles. An adaptive trimap uses segmentation confidence, local object size and image detail to preserve solid surfaces while recovering fine edges. HD mode uses the same image-adaptive refinement for every concept, including thin structures and intricate boundaries. It does not use category-specific prompt expansion or recovery rules.
 3. **Lightroom integration:** MaskMLX encodes the mask into Lightroom's native mask metadata using lossless JPEG XL, then reloads it as an editable mask. Existing adjustments are preserved, and the original image pixels are not rewritten.
 
 All inference runs locally on the Mac's GPU, without sending photographs to an external inference service.
+
+### HD processing resolution
+
+The full plugin dialog and HD quick prompt have a persistent 20–100% resolution slider. The percentage refers to the image width and height, not the pixel count: 50% uses one quarter of the pixels and 20% uses one twenty-fifth. At 100%, HD follows the original native-resolution processing path. Lower values scale the image before global SAM input preparation, local crop inference and tiled ViTMatte. For conventional RAW geometry at 50% or below, LibRaw can decode at half size directly; if the half-size geometry cannot be verified, the worker falls back to full decoding before resizing. Fast and Compare (Base) keep their existing behavior.
+
+The final alpha is resized once to Lightroom's required native mask raster during lossless encoding; original image pixels and dimensions do not change. Lower resolution can reduce RAW decoding, memory use and matting work but cannot recover fine details lost during downsampling. SAM's fixed-size neural input also means the runtime does not scale directly with pixel count. Settings persist across dialogs, and the benchmark log records the requested resolution. The private `last-alpha.png` debug image reflects the actual HD processing resolution.
+
+### Adaptive local segmentation (HD)
+
+- Contextual and finer crops cover uncertain boundaries at two scales (approximately 55% and 33% of the longest global mask dimension).
+- A maximum of six local SAM crop inferences is shared across the requested concepts. Local masks are aligned to the global mask grid before fusion; ViTMatte still produces native-resolution alpha.
+- Unmatched detections cannot replace the original selection. Strongly contradictory global labels require agreement from overlapping local crops. Missing local instances are not treated as evidence to erase them.
+- Compound include/exclude operations are applied after per-concept fusion.
+- An explicit subset of picker matches, more than six distinct concepts, a global mask shorter than 512 pixels on its longest side, or an all-selected mask skips local re-inference. Fast and Compare (ViTMatte Base) retain their existing processing paths.
+- Local inference is cancellable between crops. The prompt-independent crop image features are retained in a 1.5 GiB / 12-entry least-recently-used cache by default. The cache uses exact crop RGB pixels and dimensions, is cleared when the photo or orientation changes, and never retains text prompts or results. Identical crops can reuse features across requests and compound concepts, including metadata-only saves. Actual GPU allocator usage may exceed logical cached tensor bytes.
+- Progressive inference samples the two crop scales early, then stops only when both scales cover at least 95% of the planned weighted boundary risk and accepted predictions show negligible disagreement, or when entirely unmatched crops already sampled nearly all of that risk. Otherwise it continues to the original six-crop limit. This is a conservative heuristic, not a guarantee that remaining crops could not help.
+- For benchmarks, launch the worker with `MASKMLX_CROP_CACHE_MB=0` to disable crop caching, or `MASKMLX_PROGRESSIVE_CROPS=0` to evaluate the complete crop budget. Restart the worker after changing these settings.
+- Local predictions can share the same semantic errors as the global prediction. This is a conservative improvement, not a guarantee that missing regions will be recovered. For troubleshooting, the HD worker saves `last-global-mask.png` and `last-mask.png` before and after local inference in the private debug folder.
+
 
 ## Prompting for multiple objects
 
@@ -45,7 +64,11 @@ The benchmark submitted `people in foreground` on a fresh 1200 × 799 copy of th
 | Fast | 4.99 s | 3.14 s | 2.88–4.51 s |
 | HD (ViTMatte Small, MLX FP16) | 7.31 s | 4.63 s | 3.89–5.40 s |
 
-SAM 3 startup took 3.21 s with cached weights and is measured separately. The first HD run includes ViTMatte startup. These measurements predate embedding reuse across JPEG metadata saves. On a repeat prompt for the same photo, the worker now reuses its embedding when the oriented SAM input pixels and dimensions still match.
+SAM 3 startup took 3.21 s with cached weights and is measured separately. The first HD run includes ViTMatte startup. These measurements predate adaptive local SAM inference and embedding reuse across JPEG metadata saves; the updated HD mode adds up to six SAM crop inferences. On a repeat prompt for the same photo, the worker now reuses its embedding when the oriented SAM input pixels and dimensions still match.
+
+### Local SAM cache benchmark
+
+On the same M3 Pro, a six-crop HD segmentation experiment on a 24 MP DNG measured 11.89 s for cold local inference and 2.86 s for repeated local inference with all six crop embeddings reused (4.16× faster for this stage). The six cached feature states occupied 1,275.8 MiB of logical tensor memory; the binary mask and confidence map were bit-identical. Timing covers crop planning, local inference and fusion, not full RAW decoding, ViTMatte or Lightroom integration. Progressive inference executed three of four planned crops in a separate two-instance selection test, producing the same mask and confidence map as the complete budget. The six-crop DNG test still needed all six; savings depend on the scene and prompt.
 
 ### Inside Lightroom
 
@@ -111,6 +134,6 @@ After installing the dependencies, run from the project folder:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-These tests cover request cancellation, mask selection, template validation and metadata staging without loading the segmentation models or editing real photos.
+These tests cover request cancellation, mask selection, adaptive crop planning, progressive stopping, crop feature cache isolation and eviction, fusion, template validation and metadata staging without loading the segmentation models or editing real photos.
 
 > Experimental plugin. Test on image copies and keep backups. Fresh installations and all camera/file formats have not been fully validated.

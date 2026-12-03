@@ -35,19 +35,28 @@ def tile_progress(message, check_active=check_stop):
     check_active()
     status('BUSY',message)
 
-def decode_image(path, *, half_size):
+def decode_image(path, *, half_size, with_native_size=False):
     from PIL import Image
     from photo_support import is_rendered
 
     if is_rendered(path):
         with Image.open(path) as image:
-            return image.convert('RGB')
+            rgb=image.convert('RGB')
+        return (rgb,rgb.size) if with_native_size else rgb
 
     import rawpy
 
     with rawpy.imread(str(path)) as raw:
         sizes = raw.sizes
         image = Image.fromarray(raw.postprocess(use_camera_wb=True, user_flip=0, half_size=half_size))
+    # Half-size demosaic avoids building a native-resolution RGB buffer.
+    # Use LibRaw's active dimensions only for conventional sensor geometry;
+    # unusual layouts fall back to the full decode in decode_processing_image.
+    native_size=image.size if not half_size else None
+    if half_size and sizes.pixel_aspect==1.0:
+        candidate=(sizes.width,sizes.height)
+        if all(abs(2*d-n)<=1 for d,n in zip(image.size,candidate)):
+            native_size=candidate
     if sizes.crop_width > 0 and sizes.crop_height > 0:
         scale_x = image.width / sizes.width
         scale_y = image.height / sizes.height
@@ -64,9 +73,31 @@ def decode_image(path, *, half_size):
         )
         if 0 <= box[0] < box[2] <= image.width and 0 <= box[1] < box[3] <= image.height:
             image = image.crop(box)
+            if native_size is not None:
+                if not half_size:
+                    native_size=image.size
+                elif (0<=left<left+sizes.crop_width<=native_size[0]
+                      and 0<=top<top+sizes.crop_height<=native_size[1]):
+                    native_size=(sizes.crop_width,sizes.crop_height)
+                else:
+                    native_size=None
         elif path.suffix.lower() == '.dng':
             raise ValueError('DNG crop lies outside the decoded sensor image')
-    return image
+        elif half_size:
+            native_size=None
+    if half_size and native_size is not None and not all(abs(2*d-n)<=2 for d,n in zip(image.size,native_size)):
+        native_size=None
+    return (image,native_size) if with_native_size else image
+
+
+def decode_processing_image(path, percent):
+    from processing_resolution import resize_processing, scaled_size
+    # LibRaw half-size is safe for the requested resolution up to 50% only
+    # when the reported native geometry agrees with the decoded image.
+    image,native=decode_image(path,half_size=percent<=50,with_native_size=True)
+    if native is None or any(a>b for a,b in zip(scaled_size(native,percent),image.size)):
+        image,native=decode_image(path,half_size=False,with_native_size=True)
+    return resize_processing(image,native,percent),native
 
 def orient_image(image, orientation):
     from PIL import Image
@@ -92,11 +123,16 @@ def main():
     from photo_support import validate,signature,debug_dir,is_rendered,has_embedded_metadata
     from prompt_ops import parse_prompt, evaluate, combine_probabilities
     from match_selection import SelectionCancelled, pick_instances, restrict_to_picks
+    from crop_cache import CropEmbeddingCache
+    from processing_resolution import request_resolution
     (RUN/'picker-worker.txt').write_text(str(os.getpid()))
     (RUN/'request-worker.txt').write_text(str(os.getpid()))
+    (RUN/'resolution-worker.txt').write_text(str(os.getpid()))
     m=build_sam3_image_model(); p=Sam3Processor(m,confidence_threshold=0.35)
     cached_path=None; cached_signature=None; cached=None; im=None; highres=None; fullres=None; matte=None; base_matte=None; status('READY','Model ready — local GPU')
     cached_input = None
+    crop_cache=CropEmbeddingCache(max_bytes=int(os.environ.get("MASKMLX_CROP_CACHE_MB","1536"))*1024**2)
+    progressive=os.environ.get("MASKMLX_PROGRESSIVE_CROPS","1")!="0"
     save_helper=None
     while True:
         if stopping():
@@ -141,7 +177,7 @@ def main():
                 request = job.read_text(encoding='utf-8')
             finally:
                 job.unlink(missing_ok=True)
-            parts = request.split('\n', 7)
+            parts = request.split('\n', 8)
             token = parts[2] if len(parts) > 2 else ''
             if len(parts) < 2:
                 raise ValueError('Job request is missing the photo or prompt')
@@ -150,7 +186,8 @@ def main():
             mask_name = parts[4] if len(parts) > 4 else 'SAM: ' + prompt
             expected_count = int(parts[5]) if len(parts) > 5 else None
             temporary_name = parts[6].strip() if len(parts) > 6 else None
-            mode = parts[7].strip() if len(parts) == 8 else ''
+            mode = parts[7].strip() if len(parts) >= 8 else ''
+            resolution = request_resolution(parts,quality)
             if mode not in ('', 'pick-v1', 'job-v2', 'pick-v2'):
                 raise ValueError('Unsupported request protocol')
             interactive = mode in ('pick-v1', 'pick-v2')
@@ -183,17 +220,29 @@ def main():
             if rendered:
                 with Image.open(raw) as image:
                     orientation=int(image.getexif().get(274,orientation))
-            key=(raw_sig,orientation)
+            key=(raw_sig,orientation,resolution)
+            crop_cache.set_scope((raw,orientation))
             if cached_path!=raw or cached_signature!=key:
                 status('BUSY','Preparing image and encoding')
                 check_active()
-                next_image = decode_image(raw, half_size=True)
-                if rendered:
-                    next_image.thumbnail((2880, 2880), Image.Resampling.LANCZOS)
-                next_image = orient_image(next_image, orientation)
-                next_highres = next_image.copy()
-                next_highres.thumbnail((2880, 2880))
-                next_image.thumbnail((1920, 1920))
+                next_fullres=None
+                if resolution<100:
+                    # At reduced HD settings every downstream stage receives
+                    # the same scaled source, including the local SAM crops.
+                    status('BUSY',f'Preparing {resolution}% processing image')
+                    scaled,native_size=decode_processing_image(raw,resolution)
+                    next_fullres=orient_image(scaled,orientation)
+                    next_image=next_fullres.copy()
+                    print(f'HD processing resolution: {resolution}% of {native_size}, oriented {next_fullres.size}',flush=True)
+                else:
+                    # Keep the existing 100%/Fast/Base path pixel-equivalent.
+                    next_image=decode_image(raw,half_size=True)
+                    if rendered:
+                        next_image.thumbnail((2880,2880),Image.Resampling.LANCZOS)
+                    next_image=orient_image(next_image,orientation)
+                next_highres=next_image.copy()
+                next_highres.thumbnail((2880,2880))
+                next_image.thumbnail((1920,1920))
                 # Hash the exact oriented RGB input. A metadata rewrite can change
                 # the file signature while leaving every SAM input pixel intact.
                 model_input = (next_image.size, orientation, hashlib.sha256(next_image.tobytes()).digest())
@@ -204,9 +253,10 @@ def main():
                 else:
                     print('Reusing SAM image embedding after file change', flush=True)
                 # A thumbnail can match even when fine detail at HD scale changes.
-                im, highres, fullres = next_image, next_highres, None
+                im, highres, fullres = next_image, next_highres, next_fullres
                 cached_path, cached_signature = raw, key
             probabilities={}
+            concept_masks={}
             instances = []
             def detect(term, collect=False):
                 check_active()
@@ -230,7 +280,9 @@ def main():
                     for i, mask in enumerate(a):
                         if mask.any():
                             instances.append((mask, None if prob is None else prob[i]))
-                return np.any(a,axis=0),len(scores)
+                union=np.any(a,axis=0)
+                concept_masks[term]=union
+                return union,len(scores)
             def detect_prompt(term):
                 return detect(term, collect=interactive and term in plan.include)
 
@@ -239,6 +291,7 @@ def main():
             if missing:
                 complete('NONE','No matching objects found for: '+', '.join(missing)+'; no files changed'); continue
             probability = combine_probabilities(plan, probabilities) if quality in ('hd','base') else None
+            picked_subset=False
             if interactive and len(instances) > 1:
                 check_active()
                 status('PICKING',f'Choose from {len(instances)} matches')
@@ -247,11 +300,65 @@ def main():
                 if picks is not None:
                     combined, probability = restrict_to_picks(instances, picks, combined, probability, plan.invert)
                     count = len(picks)
+                    picked_subset=len(picks)<len(instances)
                 status('BUSY','Combining mask regions')
             instances.clear()
             check_active()
             if not np.any(combined):
                 complete('NONE','Mask is empty after combining; no files changed'); continue
+            if quality=='hd':
+                # The global masks stay available for inspection, and local
+                # crops never mutate the cached global SAM image embedding.
+                Image.fromarray(combined.astype('uint8')*255).save(debug/'last-global-mask.png')
+                if fullres is None:
+                    check_active()
+                    status('BUSY','Decoding full-resolution image')
+                    fullres=orient_image(decode_image(raw, half_size=False), orientation)
+                terms=tuple(dict.fromkeys(plan.include+plan.exclude))
+                # Never let a local crop reintroduce a match explicitly
+                # rejected by the user. For now, subsets retain ordinary HD.
+                if not picked_subset and len(terms)<=6:
+                    from local_segmentation import refine_local
+                    remaining=6
+                    cache_before=(crop_cache.hits,crop_cache.misses)
+                    for i,term in enumerate(terms):
+                        check_active()
+                        budget=remaining//(len(terms)-i)
+                        def infer_crop(crop):
+                            check_active()
+                            local_state,hit=crop_cache.get(crop,p.set_image)
+                            check_active()
+                            if hit: print("Local SAM crop embedding cache hit",flush=True)
+                            try:
+                                result=p.set_text_prompt(term,local_state)
+                                mx.eval(result['mask_logits'],result['scores'])
+                                check_active()
+                                scores=np.asarray(result['scores'])
+                                maps=np.asarray(result['mask_logits'],dtype=np.float32).reshape(-1,crop.height,crop.width)
+                                return list(zip(maps,scores))
+                            finally:
+                                # Prompt containers are isolated from cached image features.
+                                p.reset_all_prompts(local_state)
+                        concept_masks[term],probabilities[term],stats=refine_local(
+                            fullres,concept_masks[term],probabilities[term],infer_crop,
+                            budget=budget,progressive=progressive,check_active=check_active,
+                            progress=lambda msg:status('BUSY',msg))
+                        remaining-=stats['executed']
+                        print('Local SAM:',term,stats,flush=True)
+                    print('Local SAM cache:',{'hits':crop_cache.hits-cache_before[0],
+                          'misses':crop_cache.misses-cache_before[1],'entries':len(crop_cache.entries),
+                          'MiB':round(crop_cache.bytes/1024**2,1)},flush=True)
+                    # Apply requested Boolean operations after per-concept
+                    # fusion, so exclusions are not overwritten by refinement.
+                    combined,_,missing=evaluate(plan,lambda term:(concept_masks[term],1))
+                    if missing:
+                        raise RuntimeError('Local segmentation lost a requested concept')
+                    probability=combine_probabilities(plan,probabilities)
+                else:
+                    print('Local SAM skipped: explicit match subset or more than six concepts',flush=True)
+                check_active()
+                if not np.any(combined):
+                    complete('NONE','Mask is empty after local segmentation; no files changed'); continue
             status('BUSY','Combining mask regions')
             mask=Image.fromarray(combined.astype('uint8')*255)
             mask.save(debug/'last-mask.png')
@@ -285,6 +392,8 @@ def main():
                 check_active()
                 if plan.invert: mask=Image.fromarray(255-np.asarray(mask))
                 mask.save(debug/'last-alpha.png')
+                if quality=='hd':
+                    print(f'HD alpha at {resolution}%: {mask.width}x{mask.height}; encoder resizes to Lightroom template',flush=True)
             mask = orient_image(mask, {6: 8, 8: 6}.get(orientation, orientation))
             if offline:
                 complete('OK','Offline mask test completed; Lightroom metadata unchanged'); continue
