@@ -18,6 +18,7 @@ htmlcov/
 # Generated local configuration and native executables
 /MaskMLX.lrplugin/Root.lua
 /quickkey
+/matchpicker
 /lifecycle
 *.dSYM/
 

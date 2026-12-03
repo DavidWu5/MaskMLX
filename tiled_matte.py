@@ -75,12 +75,12 @@ class TiledMatte:
             self.device='cpu'; self.model.to('cpu'); self.torch.mps.empty_cache(); a=infer()
         if not np.isfinite(a).all(): raise RuntimeError('Invalid tile alpha')
         return np.clip(a,0,1)
-    def refine(self,image,binary,probability=None,debug_dir=None,hair_region=None,protect_core=None,progress=lambda _:None):
+    def refine(self,image,binary,probability=None,debug_dir=None,progress=lambda _:None):
         w,h=image.size
         # Global semantic trimap at native Adobe mask scale, then native RAW
         # pixels for each patch. Avoid full-resolution distance-transform RAM.
         guide=image.copy(); guide.thumbnail((2880,2880),Image.Resampling.LANCZOS)
-        _,tri,stats=make_trimap(binary,guide.size,probability,image=guide,hair_region=hair_region,protect_core=protect_core)
+        _,tri,stats=make_trimap(binary,guide.size,probability,image=guide)
         tri=np.asarray(Image.fromarray(tri).resize((w,h),Image.Resampling.NEAREST))
         unknown=tri==128
         if debug_dir is not None: Image.fromarray(tri).save(debug_dir/'last-trimap.png')

@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi
 
-def make_trimap(binary, size, probability=None, image=None, hair_region=None, protect_core=None):
+def make_trimap(binary, size, probability=None, image=None):
     """Object-relative conservative trimap with image-supported fine detail.
     Work at guide scale; labels remain semantic anchors, not opacity targets.
     """
@@ -17,7 +17,7 @@ def make_trimap(binary, size, probability=None, image=None, hair_region=None, pr
     labels,n=ndi.label(mask)
     scale=max(w,h)/2880
     # Connected-object radius, additionally capped by the local medial thickness.
-    # Nearby people can touch; local thickness prevents large connected groups
+    # Nearby objects can touch; local thickness prevents large connected groups
     # from imposing a large band on their narrow details.
     sizes=np.zeros(n+1,np.float32)
     for i,sl in enumerate(ndi.find_objects(labels),1):
@@ -39,7 +39,7 @@ def make_trimap(binary, size, probability=None, image=None, hair_region=None, pr
     else:
         inner=(inside>cap)|((inside>minimum)&(prob>=.95))
         outer=(outside>cap)|((outside>minimum)&(prob<=.05))
-    released=0; detail_pixels=0; reach_max=0; image_detail=0
+    image_detail=0; released=0; detail_pixels=0
     if image is not None and inner.any() and outer.any():
         rgb=np.asarray(image.convert('RGB'),dtype=np.float32)/255
         smooth=ndi.gaussian_filter(rgb,sigma=(1.2,1.2,0))
@@ -59,54 +59,20 @@ def make_trimap(binary, size, probability=None, image=None, hair_region=None, pr
         coherent=(contrast>.035)&(residual<.065)&textured
         close=np.maximum(inside,outside)<=np.maximum(cap,6*scale)
         candidate=coherent&close&(((~mask)&(mix>.22))|(mask&(mix<.78)))
+        released=int(np.count_nonzero(inner&candidate))
+        detail_pixels=int(np.count_nonzero(outer&candidate))
         inner[candidate]=False;outer[candidate]=False
         image_detail=int(candidate.sum())
-        if hair_region is not None and np.any(hair_region):
-            detail=np.asarray(Image.fromarray(np.asarray(hair_region,dtype=np.uint8)*255).resize(size,Image.Resampling.NEAREST))>0
-            detail &= mask
-            dl,dn=ndi.label(detail)
-            for i,sl in enumerate(ndi.find_objects(dl),1):
-                if sl is None:continue
-                length=min(sl[0].stop-sl[0].start,sl[1].stop-sl[1].start)
-                if length<3:continue
-                # A small head gets a small band. A close-up can earn a
-                # larger one, but never a blanket 100-pixel dilation.
-                reach=max(3,round(min(38*scale,length*.12)))
-                reach_max=max(reach_max,reach)
-                ys=slice(max(0,sl[0].start-reach),min(h,sl[0].stop+reach))
-                xs=slice(max(0,sl[1].start-reach),min(w,sl[1].stop+reach))
-                box=(ys,xs);component=dl[box]==i
-                near=ndi.distance_transform_edt(~component)<=reach
-                # Require image evidence of foreground in the outer band;
-                # background-like gaps require contrast against local hair.
-                # Confident opaque non-detail regions cannot be unlocked.
-                col=coherent[box]
-                dist_in=inside[box];dist_out=outside[box]
-                exterior=near&(~mask[box])&(dist_out<=reach)&col&(mix[box]>.23)
-                gap=component&(dist_in<=max(reach,length*.22))&(contrast[box]>.045)&(residual[box]<.065)&(mix[box]<.32)
-                if prob is not None:
-                    gap |= component&(dist_in<=reach)&col&(mix[box]<.55)&(prob[box]<.85)
-                # Only immediate neighbors of a supported candidate are freed,
-                # preserving the foreground/background anchors elsewhere.
-                exterior=ndi.binary_dilation(exterior,iterations=1)&near&(~mask[box])&(dist_out<=reach)
-                gap=ndi.binary_dilation(gap,iterations=1)&component&(dist_in<=max(reach,length*.22))
-                released+=int(np.count_nonzero(inner[box]&gap))
-                detail_pixels+=int(np.count_nonzero(outer[box]&exterior))
-                inner[box][gap]=False;outer[box][exterior]=False
     for i,sl in enumerate(ndi.find_objects(labels),1):
         if sl is None:continue
         component=labels[sl]==i
         if not np.any(inner[sl]&component):
             peak=inside[sl][component].max()
             inner[sl]|=component&(inside[sl]>=max(1,peak*.8))
-    protected_count=0
-    if protect_core is not None:
-        core=np.asarray(Image.fromarray(np.asarray(protect_core,dtype=np.uint8)*255).resize(size,Image.Resampling.NEAREST))>0
-        core &= mask;protected_count=int(core.sum());inner[core]=True;outer[core]=False
     trimap=np.full((h,w),128,np.uint8);trimap[inner]=255;trimap[outer]=0
-    stats={'min_radius':float(minimum.min()),'max_radius':float(cap.max()),'detail_reach':reach_max,
+    stats={'min_radius':float(minimum.min()),'max_radius':float(cap.max()),
            'unknown':int(np.count_nonzero(trimap==128)),'image_detail_candidates':image_detail,
-           'interior_seeds_released':released,'exterior_detail_released':detail_pixels,'protected_subject_core':protected_count}
+           'interior_seeds_released':released,'exterior_detail_released':detail_pixels}
     return mask,trimap,stats
 
 def constrain_alpha(alpha,trimap,binary):
@@ -137,9 +103,9 @@ class MatteRefiner:
         self.model=VitMatteForImageMatting.from_pretrained('hustvl/vitmatte-base-composition-1k').eval()
         self.device='mps' if torch.backends.mps.is_available() else 'cpu'
         self.model.to(self.device)
-    def refine(self, image, binary, probability=None, debug_dir=None, hair_region=None, protect_core=None):
+    def refine(self, image, binary, probability=None, debug_dir=None):
         image=image.convert('RGB'); w,h=image.size
-        mask,trimap,stats=make_trimap(binary,(w,h),probability,image=image,hair_region=hair_region,protect_core=protect_core)
+        mask,trimap,stats=make_trimap(binary,(w,h),probability,image=image)
         if debug_dir is not None:
             Image.fromarray(trimap).save(debug_dir/'last-trimap.png')
         self.report(f'Trimap {"confidence-adaptive" if probability is not None else "fixed"}: {stats}')

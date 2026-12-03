@@ -1,4 +1,11 @@
-import os, sys, time, traceback
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent; RUN=ROOT/'run'; RUN.mkdir(exist_ok=True)
 sys.path.insert(0,str(ROOT/'sam3-src'))
@@ -13,21 +20,83 @@ def stopping():
 def check_stop():
     if stopping(): raise StopRequested('Model stopped before mask commit')
 
-def tile_progress(message):
+def check_request_active(root, token, mode):
     check_stop()
+    markers = {'pick-v1': 'picker-open', 'job-v2': 'job-open', 'pick-v2': 'job-open'}
+    if mode in markers:
+        from match_selection import SelectionCancelled
+        if not re.fullmatch(r'[0-9]+-[0-9]+', token):
+            raise ValueError('Invalid request token')
+        if not (root/'research'/'transactions'/token/markers[mode]).is_file():
+            raise SelectionCancelled('Mask request cancelled')
+
+
+def tile_progress(message, check_active=check_stop):
+    check_active()
     status('BUSY',message)
+
+def decode_image(path, *, half_size):
+    from PIL import Image
+    from photo_support import is_rendered
+
+    if is_rendered(path):
+        with Image.open(path) as image:
+            return image.convert('RGB')
+
+    import rawpy
+
+    with rawpy.imread(str(path)) as raw:
+        sizes = raw.sizes
+        image = Image.fromarray(raw.postprocess(use_camera_wb=True, user_flip=0, half_size=half_size))
+    if sizes.crop_width > 0 and sizes.crop_height > 0:
+        scale_x = image.width / sizes.width
+        scale_y = image.height / sizes.height
+        left, top = sizes.crop_left_margin, sizes.crop_top_margin
+        if path.suffix.lower() == '.dng':
+            # LibRaw gives sensor coordinates; postprocess starts at the active area.
+            left -= sizes.left_margin
+            top -= sizes.top_margin
+        box = (
+            round(left * scale_x),
+            round(top * scale_y),
+            round((left + sizes.crop_width) * scale_x),
+            round((top + sizes.crop_height) * scale_y),
+        )
+        if 0 <= box[0] < box[2] <= image.width and 0 <= box[1] < box[3] <= image.height:
+            image = image.crop(box)
+        elif path.suffix.lower() == '.dng':
+            raise ValueError('DNG crop lies outside the decoded sensor image')
+    return image
+
+def orient_image(image, orientation):
+    from PIL import Image
+
+    transforms = {
+        1: None,
+        3: Image.Transpose.ROTATE_180,
+        6: Image.Transpose.ROTATE_270,
+        8: Image.Transpose.ROTATE_90,
+    }
+    if orientation not in transforms:
+        raise ValueError('Unsupported orientation')
+    transform = transforms[orientation]
+    return image if transform is None else image.transpose(transform)
 
 def main():
     status('LOADING','Loading SAM 3 MLX (first run downloads weights)')
-    import numpy as np, rawpy, mlx.core as mx
+    import numpy as np, mlx.core as mx
     from PIL import Image
     from sam3 import build_sam3_image_model
     from sam3.model.sam3_image_processor import Sam3Processor
-    from encoder import apply_demo,read_metadata
-    from photo_support import validate,signature,debug_dir,sidecars,is_rendered
+    from encoder import TEMPLATES,apply_demo,read_metadata
+    from photo_support import validate,signature,debug_dir,is_rendered,has_embedded_metadata
     from prompt_ops import parse_prompt, evaluate, combine_probabilities
+    from match_selection import SelectionCancelled, pick_instances, restrict_to_picks
+    (RUN/'picker-worker.txt').write_text(str(os.getpid()))
+    (RUN/'request-worker.txt').write_text(str(os.getpid()))
     m=build_sam3_image_model(); p=Sam3Processor(m,confidence_threshold=0.35)
     cached_path=None; cached_signature=None; cached=None; im=None; highres=None; fullres=None; matte=None; base_matte=None; status('READY','Model ready — local GPU')
+    cached_input = None
     save_helper=None
     while True:
         if stopping():
@@ -46,7 +115,6 @@ def main():
         confirm=RUN/'confirm-request.txt'
         if confirm.exists():
             action=confirm.read_text().strip(); confirm.unlink()
-            import subprocess
             try:
                 with (RUN/'confirm.log').open('a') as log:
                     if action=='save':
@@ -57,64 +125,100 @@ def main():
             except Exception as exc: print('Confirmation helper:',exc,flush=True)
         job=RUN/'job.txt'
         if not job.exists(): time.sleep(.2); continue
+        status('BUSY','Preparing request')
         if save_helper is not None:
             if save_helper.poll() is None: save_helper.terminate()
             try: save_helper.wait(timeout=1)
             except subprocess.TimeoutExpired: save_helper.kill(); save_helper.wait()
             save_helper=None
-        request=job.read_text(); job.unlink(); parts=request.split('\n',6); raw,prompt=parts[:2]; token=parts[2] if len(parts)>2 else ''; quality=parts[3].strip() if len(parts)>3 else 'fast'; mask_name=parts[4] if len(parts)>4 else 'SAM: '+prompt; expected_count=int(parts[5]) if len(parts)>5 else None; temporary_name=parts[6].strip() if len(parts)>6 else None; raw=Path(raw).resolve(); prompt=prompt.strip()
+        token = ''
         def complete(kind,message):
             if token:
                 t=RUN/'result.tmp'; t.write_text(token+'\n'+kind+'\n'+message); os.replace(t,RUN/'result.txt')
             status('READY',message)
         try:
-            check_stop()
+            try:
+                request = job.read_text(encoding='utf-8')
+            finally:
+                job.unlink(missing_ok=True)
+            parts = request.split('\n', 7)
+            token = parts[2] if len(parts) > 2 else ''
+            if len(parts) < 2:
+                raise ValueError('Job request is missing the photo or prompt')
+            path, prompt = parts[:2]
+            quality = parts[3].strip() if len(parts) > 3 else 'fast'
+            mask_name = parts[4] if len(parts) > 4 else 'SAM: ' + prompt
+            expected_count = int(parts[5]) if len(parts) > 5 else None
+            temporary_name = parts[6].strip() if len(parts) > 6 else None
+            mode = parts[7].strip() if len(parts) == 8 else ''
+            if mode not in ('', 'pick-v1', 'job-v2', 'pick-v2'):
+                raise ValueError('Unsupported request protocol')
+            interactive = mode in ('pick-v1', 'pick-v2')
+
+            def check_active():
+                check_request_active(ROOT, token, mode)
+
+            raw = Path(path)
+            prompt = prompt.strip()
+            check_active()
             raw=validate(raw); assert 0<len(prompt)<=300,'Enter a short object description'
-            from encoder import TEMPLATES
             offline=expected_count==-1 and not token and mask_name=='__MASKMLX_OFFLINE_TEST__'
             assert raw in TEMPLATES or temporary_name or offline,'Image-specific native template required'
-            xmp,acr=sidecars(raw)
+            rendered = is_rendered(raw)
             raw_sig=signature(raw)
             initial_sidecars=read_metadata(raw)
-            if is_rendered(raw) and token:
-                import json
+            if has_embedded_metadata(raw) and token:
                 from rendered_metadata import image_hash
                 manifest=ROOT/'research'/'transactions'/token/'manifest.json'
                 original=json.loads(manifest.read_text())
                 assert original['raw']==str(raw) and original['image_data_hash']==image_hash(raw),'Image data changed during Lightroom metadata save' 
             debug=debug_dir(raw)
             plan=parse_prompt(prompt)
-            orientation=__import__('re').search(r'tiff:Orientation="(\d+)"',initial_sidecars[1].decode('utf-8')); orientation=int(orientation.group(1)) if orientation else 1
-            if is_rendered(raw):
+            orientation_tag = re.search(r'tiff:Orientation="(\d+)"', initial_sidecars[1].decode('utf-8'))
+            orientation = int(orientation_tag.group(1)) if orientation_tag else 1
+            if raw.suffix.lower() == '.dng':
+                from rendered_metadata import exif
+                camera_orientation = exif('-n','-s3','-IFD0:Orientation',raw).strip()
+                if camera_orientation: orientation = int(camera_orientation)
+            if rendered:
                 with Image.open(raw) as image:
                     orientation=int(image.getexif().get(274,orientation))
             key=(raw_sig,orientation)
             if cached_path!=raw or cached_signature!=key:
                 status('BUSY','Preparing image and encoding')
-                if is_rendered(raw):
-                    with Image.open(raw) as image:
-                        im=image.convert('RGB')
-                    im.thumbnail((2880,2880),Image.Resampling.LANCZOS)
+                check_active()
+                next_image = decode_image(raw, half_size=True)
+                if rendered:
+                    next_image.thumbnail((2880, 2880), Image.Resampling.LANCZOS)
+                next_image = orient_image(next_image, orientation)
+                next_highres = next_image.copy()
+                next_highres.thumbnail((2880, 2880))
+                next_image.thumbnail((1920, 1920))
+                # Hash the exact oriented RGB input. A metadata rewrite can change
+                # the file signature while leaving every SAM input pixel intact.
+                model_input = (next_image.size, orientation, hashlib.sha256(next_image.tobytes()).digest())
+                if cached_path != raw or cached_input != model_input:
+                    check_active()
+                    cached = p.set_image(next_image)
+                    cached_input = model_input
                 else:
-                    with rawpy.imread(str(raw)) as r:
-                        s=r.sizes; im=Image.fromarray(r.postprocess(use_camera_wb=True,user_flip=0,half_size=True))
-                        if s.crop_width>0 and s.crop_height>0:
-                            sx=im.width/s.width; sy=im.height/s.height
-                            box=tuple(round(v) for v in (s.crop_left_margin*sx,s.crop_top_margin*sy,(s.crop_left_margin+s.crop_width)*sx,(s.crop_top_margin+s.crop_height)*sy))
-                            if box[2]<=im.width and box[3]<=im.height: im=im.crop(box)
-                transforms={6:Image.Transpose.ROTATE_270,8:Image.Transpose.ROTATE_90,3:Image.Transpose.ROTATE_180}; assert orientation in (1,3,6,8),'Unsupported orientation'
-                if orientation in transforms: im=im.transpose(transforms[orientation])
-                fullres=None; highres=im.copy(); highres.thumbnail((2880,2880)); im.thumbnail((1920,1920)); cached=p.set_image(im); cached_path=raw; cached_signature=key
+                    print('Reusing SAM image embedding after file change', flush=True)
+                # A thumbnail can match even when fine detail at HD scale changes.
+                im, highres, fullres = next_image, next_highres, None
+                cached_path, cached_signature = raw, key
             probabilities={}
-            def detect(term):
-                check_stop()
+            instances = []
+            def detect(term, collect=False):
+                check_active()
                 p.reset_all_prompts(cached)
                 result=p.set_text_prompt(term,cached)
                 mx.eval(result['masks'],result['scores'])
+                check_active()
                 scores=np.asarray(result['scores'])
                 print('Concept:',term,'instances:',len(scores),flush=True)
                 if not len(scores): return None,0
                 a=np.asarray(result['masks']).reshape(-1,im.height,im.width)
+                prob = None
                 if quality in ('hd','base'):
                     # The installed processor calls this mask_logits, but it
                     # already applied sigmoid. Do not sigmoid it again.
@@ -122,60 +226,30 @@ def main():
                     prob=np.asarray(result['mask_logits'],dtype=np.float32).reshape(-1,im.height,im.width)
                     assert np.isfinite(prob).all() and prob.min()>=0 and prob.max()<=1,'Invalid SAM pixel probabilities'
                     probabilities[term]=np.max(prob,axis=0)
+                if collect:
+                    for i, mask in enumerate(a):
+                        if mask.any():
+                            instances.append((mask, None if prob is None else prob[i]))
                 return np.any(a,axis=0),len(scores)
-            combined,count,missing=evaluate(plan,detect,lambda msg:status('BUSY',msg))
-            import re
-            direct_background=len(plan.include)==1 and not plan.exclude and not plan.invert and plan.include[0].casefold() in ('background','photo background','image background')
-            # Protect person pixels from a background prediction. Only add
-            # body parts attached to a detected person, not arbitrary objects.
-            protected=None; ear_core=None; person_core=None; detected_hair=None
-            if direct_background and not missing:
-                status('BUSY','Checking background for missed people')
-                person,_=detect('person')
-                if person is not None and person.any():
-                    from scipy import ndimage as ndi
-                    protected=person.copy()
-                    person_core=ndi.distance_transform_edt(person)>4
-                    Image.fromarray(person.astype('uint8')*255).save(debug/'last-person.png')
-                    if quality in ('hd','base'): protect_prob=probabilities['person'].copy()
-                    nearby=ndi.binary_dilation(person,iterations=max(8,round(max(person.shape)*.025)))
-                    for part in ('ear','hair'):
-                        status('BUSY','Protecting subject '+part)
-                        part_mask,_=detect(part)
-                        if part_mask is None: continue
-                        labels,n=ndi.label(part_mask)
-                        for i in range(1,n+1):
-                            component=labels==i
-                            if not np.any(component&nearby): continue
-                            protected |= component
-                            if part=='ear':
-                                if ear_core is None: ear_core=np.zeros_like(person)
-                                ear_core |= ndi.distance_transform_edt(component)>1.5
-                            if part=='hair':
-                                if detected_hair is None: detected_hair=np.zeros_like(person)
-                                detected_hair |= component
-                            if quality in ('hd','base'):
-                                protect_prob=np.maximum(protect_prob,np.where(component,probabilities[part],0))
-                    print('Background subject protection:',int(np.count_nonzero(combined&protected)),'pixels recovered',flush=True)
-                    combined &= ~protected
-                    if ear_core is not None:
-                        print('Ear foreground core:',np.count_nonzero(ear_core),'SAM pixels',flush=True)
-                        Image.fromarray(ear_core.astype('uint8')*255).save(debug/'last-ear-core.png')
-                    # Remove thin isolated border fragments from a background
-                    # complement when they do not touch the detected subject.
-                    # Do not remove disconnected non-border foreground objects.
-                    fg=~combined; labels,n=ndi.label(fg)
-                    border_ids=np.unique(np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1])))
-                    removed=0
-                    for k in border_ids:
-                        if k==0: continue
-                        c=labels==k
-                        if np.any(c&nearby): continue
-                        if np.count_nonzero(c)<fg.size*.005 and ndi.distance_transform_edt(c).max()<max(6,round(max(fg.shape)*.008)):
-                            combined[c]=True; removed+=int(np.count_nonzero(c))
-                    if removed: print('Removed isolated border artifacts:',removed,flush=True)
+            def detect_prompt(term):
+                return detect(term, collect=interactive and term in plan.include)
+
+            combined,count,missing=evaluate(plan,detect_prompt,lambda msg:status('BUSY',msg))
+            check_active()
             if missing:
                 complete('NONE','No matching objects found for: '+', '.join(missing)+'; no files changed'); continue
+            probability = combine_probabilities(plan, probabilities) if quality in ('hd','base') else None
+            if interactive and len(instances) > 1:
+                check_active()
+                status('PICKING',f'Choose from {len(instances)} matches')
+                picks = pick_instances(im, instances, ROOT/'matchpicker', RUN, check_active)
+                check_active()
+                if picks is not None:
+                    combined, probability = restrict_to_picks(instances, picks, combined, probability, plan.invert)
+                    count = len(picks)
+                status('BUSY','Combining mask regions')
+            instances.clear()
+            check_active()
             if not np.any(combined):
                 complete('NONE','Mask is empty after combining; no files changed'); continue
             status('BUSY','Combining mask regions')
@@ -188,18 +262,9 @@ def main():
                         from tiled_matte import TiledMatte
                         matte=TiledMatte(report=print)
                     if fullres is None:
+                        check_active()
                         status('BUSY','Decoding full-resolution image')
-                        if is_rendered(raw):
-                            with Image.open(raw) as image:
-                                fullres=image.convert('RGB')
-                        else:
-                            with rawpy.imread(str(raw)) as r:
-                                sz=r.sizes; fullres=Image.fromarray(r.postprocess(use_camera_wb=True,user_flip=0,half_size=False))
-                                if sz.crop_width>0 and sz.crop_height>0:
-                                    sx=fullres.width/sz.width; sy=fullres.height/sz.height
-                                    box=tuple(round(v) for v in (sz.crop_left_margin*sx,sz.crop_top_margin*sy,(sz.crop_left_margin+sz.crop_width)*sx,(sz.crop_top_margin+sz.crop_height)*sy))
-                                    if box[2]<=fullres.width and box[3]<=fullres.height: fullres=fullres.crop(box)
-                        if orientation in transforms: fullres=fullres.transpose(transforms[orientation])
+                        fullres = orient_image(decode_image(raw, half_size=False), orientation)
                     refiner=matte; source=fullres
                 else:
                     if base_matte is None:
@@ -208,45 +273,26 @@ def main():
                         base_matte=MatteRefiner(report=print)
                     refiner=base_matte; source=highres
                 status('BUSY','Building confidence-adaptive trimap')
-                probability=combine_probabilities(plan,probabilities)
-                if direct_background and protected is not None:
-                    probability=np.minimum(probability,1-protect_prob)
                 Image.fromarray(np.rint(probability*255).astype('uint8')).save(debug/'last-probability.png')
-                invert_for_matte=plan.invert or direct_background
-                foreground=~combined if invert_for_matte else combined
-                foreground_prob=1.0-probability if invert_for_matte else probability
-                hair_region=None
-                terms=' '.join(plan.include+plan.exclude).casefold()
-                hair_related=bool(re.search(r'\b(hair|head|person|people|subject|background|portrait|face|human|man|woman|fur)\b',terms))
-                if hair_related:
-                    if len(plan.include)==1 and plan.include[0].casefold()=='hair' and not plan.exclude:
-                        hair_region=foreground
-                    else:
-                        status('BUSY','Detecting hair detail for trimap')
-                        hair_region,_=detect('hair')
-                        if hair_region is not None: hair_region=hair_region & foreground
-                protect_core=None
-                if direct_background and person_core is not None:
-                    from scipy import ndimage as ndi
-                    protect_core=person_core.copy()
-                    # Keep hair soft, but protect separately detected ear skin.
-                    if hair_region is not None:
-                        protect_core &= ~ndi.binary_dilation(hair_region,iterations=5)
-                    if ear_core is not None: protect_core |= ear_core
-                    protect_core &= foreground
-                    print('Protected foreground core:',np.count_nonzero(protect_core),flush=True)
+                # Explicit Boolean complements are refined in their original
+                # polarity, then inverted back. No concept changes matting.
+                foreground=~combined if plan.invert else combined
+                foreground_prob=1.0-probability if plan.invert else probability
                 status('BUSY','Refining uncertain regions')
-                kwargs={'progress':tile_progress} if quality=='hd' else {}
-                mask=refiner.refine(source,foreground,foreground_prob,debug_dir=debug,hair_region=hair_region,protect_core=protect_core,**kwargs)
-                if invert_for_matte: mask=Image.fromarray(255-np.asarray(mask))
+                check_active()
+                kwargs={'progress':lambda message: tile_progress(message, check_active)} if quality=='hd' else {}
+                mask=refiner.refine(source,foreground,foreground_prob,debug_dir=debug,**kwargs)
+                check_active()
+                if plan.invert: mask=Image.fromarray(255-np.asarray(mask))
                 mask.save(debug/'last-alpha.png')
-            inverse={6:Image.Transpose.ROTATE_90,8:Image.Transpose.ROTATE_270,3:Image.Transpose.ROTATE_180}
-            if orientation in inverse: mask=mask.transpose(inverse[orientation])
-            if expected_count==-1 and not token and mask_name=='__MASKMLX_OFFLINE_TEST__':
+            mask = orient_image(mask, {6: 8, 8: 6}.get(orientation, orientation))
+            if offline:
                 complete('OK','Offline mask test completed; Lightroom metadata unchanged'); continue
-            check_stop()
-            status('BUSY','Encoding lossless JPEG XL and ACR'); backup=apply_demo(raw,mask,mask_name,expected_count=expected_count,temporary_name=temporary_name,expected_sidecars=initial_sidecars,expected_raw=raw_sig)
+            check_active()
+            status('BUSY','Encoding lossless JPEG XL and ACR'); backup=apply_demo(raw,mask,mask_name,expected_count=expected_count,temporary_name=temporary_name,expected_sidecars=initial_sidecars,expected_raw=raw_sig,before_commit=check_active)
             complete('OK',f'{count} detected region(s). {quality.upper()} mask encoded; ready for Lightroom. Backup: {backup.name}')
+        except SelectionCancelled as e:
+            complete('CANCELLED',str(e))
         except StopRequested as e:
             complete('ERROR',str(e))
         except Exception as e:

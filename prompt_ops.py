@@ -26,12 +26,6 @@ def parse_prompt(prompt):
         parts=re.split(r'\s+(?:without|excluding|except(?:\s+for)?|minus|but not)\s+', prompt, flags=re.I)
         if len(parts)>2: raise ValueError('Use one exclusion clause at a time')
         plan=Plan(concepts(parts[0]), concepts(parts[1]) if len(parts)==2 else ())
-    # In portrait prompts SAM 3 may interpret "head" as only the hair.
-    # Expand the exact standalone concept; do not alter descriptive phrases.
-    def expand(terms):
-        return tuple(dict.fromkeys(part for term in terms for part in
-            (('head','face') if term.casefold() in ('head','human head') else (term,))))
-    plan=Plan(expand(plan.include),expand(plan.exclude),plan.invert)
     if any(not s for s in plan.include+plan.exclude): raise ValueError('Incomplete object description')
     if len(plan.include)+len(plan.exclude)>10: raise ValueError('Use up to 10 object descriptions')
     return plan

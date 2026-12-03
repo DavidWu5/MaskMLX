@@ -14,6 +14,7 @@ fi
 git -C sam3-src checkout --detach "$SAM_COMMIT"
 uv venv --python 3.13 .venv
 uv pip install --python .venv/bin/python -r requirements.txt -e ./sam3-src
+swiftc -O MatchPicker.swift -o matchpicker
 swiftc -O QuickKey.swift -o quickkey
 swiftc -O Lifecycle.swift -o lifecycle
 mkdir -p run

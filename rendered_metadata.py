@@ -6,6 +6,16 @@ EXIFTOOL=shutil.which('exiftool') or '/opt/homebrew/bin/exiftool'
 def exif(*args):
     return subprocess.check_output([EXIFTOOL,*map(str,args)],stderr=subprocess.PIPE)
 def image_hash(path):
+    if Path(path).suffix.lower() == '.dng':
+        import rawpy
+        with rawpy.imread(str(path)) as raw:
+            pixels = raw.raw_image
+            if pixels.ndim != 2 or raw.raw_pattern is None:
+                raise ValueError('Only mosaic camera DNGs are supported')
+            digest = hashlib.sha256()
+            digest.update(str((pixels.shape, pixels.dtype.str)).encode())
+            digest.update(pixels.tobytes())
+            return digest.hexdigest()
     h=exif('-api','RequestAll=3','-s3','-ImageDataHash',path).strip()
     assert len(h)==32 and all(c in b'0123456789abcdefABCDEF' for c in h),'Cannot verify original image data'
     return h.decode()
@@ -45,10 +55,8 @@ def read_tiff_records(b):
         assert hashlib.md5(r).digest()==d and d not in out,'Invalid embedded TIFF mask digest'
         out[d]=r
     return out
-def write_tiff(b,xmp,records):
+def write_tiff(b,xmp,records=None):
     e,entries=tiff_directory(b)
-    old=read_tiff_records(b)
-    assert all(records.get(d)==r for d,r in old.items()),'Existing TIFF mask records changed'
     out=bytearray(b)
     def append(data):
         out.extend(b'\0'*(-len(out)%2));off=len(out);out.extend(data);assert len(out)<2**32;return off
@@ -56,19 +64,22 @@ def write_tiff(b,xmp,records):
         if len(data)<=4:v=data.ljust(4,b'\0')
         else:v=struct.pack(e+'I',append(data))
         entries[tag]=struct.pack(e+'HHI',tag,typ,count)+v
-    # Reuse existing native raster offsets. Append only new records.
-    off0,k=tag_payload(b,e,entries,52541,4)
-    offsets=dict(zip(old,struct.unpack(e+'I'*k,off0)))
-    for d,r in records.items():
-        if d not in offsets: offsets[d]=append(r)
     set_tag(700,1,len(xmp),xmp)
-    set_tag(52540,1,16*len(records),b''.join(records))
-    set_tag(52541,4,len(records),struct.pack(e+'I'*len(records),*(offsets[d] for d in records)))
-    set_tag(52542,4,len(records),struct.pack(e+'I'*len(records),*(len(r) for r in records.values())))
+    if records is not None:
+        old=read_tiff_records(b)
+        assert all(records.get(d)==r for d,r in old.items()),'Existing TIFF mask records changed'
+        # Reuse existing native raster offsets. Append only new records.
+        off0,k=tag_payload(b,e,entries,52541,4)
+        offsets=dict(zip(old,struct.unpack(e+'I'*k,off0)))
+        for d,r in records.items():
+            if d not in offsets: offsets[d]=append(r)
+        set_tag(52540,1,16*len(records),b''.join(records))
+        set_tag(52541,4,len(records),struct.pack(e+'I'*len(records),*(offsets[d] for d in records)))
+        set_tag(52542,4,len(records),struct.pack(e+'I'*len(records),*(len(r) for r in records.values())))
     offset=append(struct.pack(e+'H',len(entries))+b''.join(entries[k] for k in sorted(entries))+b'\0'*4)
     struct.pack_into(e+'I',out,4,offset)
     result=bytes(out)
-    assert read_tiff_records(result)==records
+    if records is not None: assert read_tiff_records(result)==records
     return result
 def write_xmp_copy(source,dest,xmp):
     shutil.copy2(source,dest)

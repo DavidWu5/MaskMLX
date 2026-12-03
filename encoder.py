@@ -111,12 +111,12 @@ def prepare(acr_bytes,xmp_bytes,bitmap,name,template=None,temporary_name=None):
     assert existing==[ET.tostring(e,method='c14n') for e in seq if e is not new],'Existing mask changed'
     assert refs(root)<=records.keys()
     return pack_acr(records,prefix),ET.tostring(root.getroottree(),encoding='UTF-8',xml_declaration=False),desc.get(CRS+'CorrectionSyncID')
-def apply_demo(raw,bitmap,name,expected_count=None,temporary_name=None,expected_sidecars=None,expected_raw=None):
+def apply_demo(raw,bitmap,name,expected_count=None,temporary_name=None,expected_sidecars=None,expected_raw=None,before_commit=lambda:None):
     from photo_support import validate,signature
     raw=validate(raw)
-    from photo_support import is_rendered
-    if is_rendered(raw):
-        return apply_rendered(raw,bitmap,name,expected_count,temporary_name,expected_sidecars,expected_raw)
+    from photo_support import has_embedded_metadata
+    if has_embedded_metadata(raw):
+        return apply_rendered(raw,bitmap,name,expected_count,temporary_name,expected_sidecars,expected_raw,before_commit=before_commit)
     assert raw in TEMPLATES or temporary_name,'Image-specific native template required'
     if expected_raw is not None: assert signature(raw)==expected_raw,'RAW changed during inference' 
     acr=raw.with_suffix('.acr'); xmp=raw.with_suffix('.xmp')
@@ -127,33 +127,56 @@ def apply_demo(raw,bitmap,name,expected_count=None,temporary_name=None,expected_
         old_group=old_root.find('.//'+CRS+'MaskGroupBasedCorrections')
         count=0 if old_group is None else len(old_group.find(RDF+'Seq'))
         assert count==expected_count,f'Catalog/sidecar mask count mismatch ({expected_count} vs {count}); save metadata before retrying'
+    before_commit()
     output,x,sync=prepare(old_a,old_x,bitmap,name,TEMPLATES.get(raw),temporary_name)
     backup=(raw.parent/'backups' if raw in TEMPLATES else ROOT/'research'/'sidecar-backups')/str(time.time_ns()); backup.mkdir(parents=True)
     if old_a is not None: (backup/acr.name).write_bytes(old_a)
     (backup/xmp.name).write_bytes(old_x)
-    assert (acr.read_bytes() if acr.exists() else None)==old_a and xmp.read_bytes()==old_x,'Sidecars changed; abort'
-    def atomic(path,data):
-        if data is None: path.unlink(missing_ok=True); return
-        temp=path.with_name(path.name+'.maskmlx-tmp'); temp.write_bytes(data); os.replace(temp,path)
-    try:
-        atomic(acr,output); atomic(xmp,x)
-    except Exception:
-        atomic(acr,old_a); atomic(xmp,old_x); raise
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='.maskmlx-', dir=raw.parent) as folder:
+        stage = Path(folder)
+        new_acr, new_xmp = stage/'new.acr', stage/'new.xmp'
+        new_acr.write_bytes(output); new_xmp.write_bytes(x)
+        if old_a is not None: (stage/'old.acr').write_bytes(old_a)
+        assert expected_raw is None or signature(raw)==expected_raw,'RAW changed before commit'
+        assert (acr.read_bytes() if acr.exists() else None)==old_a and xmp.read_bytes()==old_x,'Sidecars changed; abort'
+        # Cancellation is checked after staging, before either original changes.
+        # Once the two-file commit starts, finish it or restore the first file.
+        before_commit()
+        os.replace(new_acr,acr)
+        try:
+            os.replace(new_xmp,xmp)
+        except Exception:
+            if old_a is None: acr.unlink(missing_ok=True)
+            else: os.replace(stage/'old.acr',acr)
+            raise
     return backup
 
 def read_metadata(raw):
-    from photo_support import is_rendered
-    from rendered_metadata import xmp_packet,read_tiff_records
+    from photo_support import has_embedded_metadata
+    from rendered_metadata import xmp_packet,read_tiff_records,tiff_directory
     raw=Path(raw);acr=raw.with_suffix('.acr')
-    if not is_rendered(raw): return (acr.read_bytes() if acr.exists() else None,raw.with_suffix('.xmp').read_bytes())
+    if not has_embedded_metadata(raw): return (acr.read_bytes() if acr.exists() else None,raw.with_suffix('.xmp').read_bytes())
     x=xmp_packet(raw)
+    if raw.suffix.lower() == '.dng':
+        data = raw.read_bytes()
+        _, entries = tiff_directory(data)
+        table_tags = {52540, 52541, 52542}
+        if table_tags.intersection(entries):
+            if not table_tags.issubset(entries):
+                raise ValueError('Incomplete embedded DNG mask table')
+            if acr.exists():
+                raise ValueError('DNG has both embedded tables and an ACR sidecar')
+            return pack_acr(read_tiff_records(data)), x
+        if not acr.exists():
+            raise ValueError('DNG has no native mask table; save a Lightroom Subject mask first')
     if raw.suffix.lower() in ('.tif','.tiff'):
         assert not acr.exists(),'Unexpected external ACR for TIFF'
         return pack_acr(read_tiff_records(raw.read_bytes()),b'ACR\0\x01\0\0\0TIF\0'),x
     assert acr.exists(),'Native ACR missing'
     return acr.read_bytes(),x
 
-def apply_rendered(raw,bitmap,name,expected_count,temporary_name,expected_sidecars,expected_raw):
+def apply_rendered(raw,bitmap,name,expected_count,temporary_name,expected_sidecars,expected_raw,before_commit=lambda:None):
     from photo_support import signature
     from rendered_metadata import image_hash,write_tiff,write_xmp_copy,xmp_packet
     import tempfile
@@ -163,28 +186,34 @@ def apply_rendered(raw,bitmap,name,expected_count,temporary_name,expected_sideca
     assert expected_sidecars is None or (old_a,old_x)==expected_sidecars,'Metadata changed during inference'
     r=ET.fromstring(old_x);seq=r.find('.//'+CRS+'MaskGroupBasedCorrections').find(RDF+'Seq')
     assert expected_count is None or len(seq)==expected_count,'Catalog metadata mask count mismatch'
+    before_commit()
     a,x,_=prepare(old_a,old_x,bitmap,name,temporary_name=temporary_name)
     backup=ROOT/'research'/'sidecar-backups'/str(time.time_ns());backup.mkdir(parents=True)
     shutil.copy2(raw,backup/raw.name)
-    acr=raw.with_suffix('.acr'); tiff=raw.suffix.lower() in ('.tif','.tiff')
-    if not tiff: (backup/acr.name).write_bytes(old_a)
+    acr=raw.with_suffix('.acr')
+    dng = raw.suffix.lower() == '.dng'
+    embedded = raw.suffix.lower() in ('.tif','.tiff') or (dng and not acr.exists())
+    if not embedded: (backup/acr.name).write_bytes(old_a)
     (backup/'original-xmp.xml').write_bytes(old_x)
     before=image_hash(raw)
     fd,tmp=tempfile.mkstemp(prefix='.maskmlx-',suffix=raw.suffix,dir=raw.parent);os.close(fd);stage=Path(tmp)
     astage=stage.with_suffix('.acr')
     try:
-        if tiff:
-            shutil.copy2(raw,stage);stage.write_bytes(write_tiff(raw.read_bytes(),x,parse_acr(a)))
+        if embedded or dng:
+            shutil.copy2(raw,stage)
+            stage.write_bytes(write_tiff(raw.read_bytes(),x,parse_acr(a) if embedded else None))
+            if not embedded: astage.write_bytes(a)
         else:
             write_xmp_copy(raw,stage,x);astage.write_bytes(a)
         assert image_hash(stage)==before,'Image data changed; aborting'
         assert ET.tostring(ET.fromstring(xmp_packet(stage)),method='c14n')==ET.tostring(ET.fromstring(x),method='c14n'),'Embedded XMP changed'
         assert expected_raw is None or signature(raw)==expected_raw,'Image changed before commit'
         assert read_metadata(raw)==(old_a,old_x),'Metadata changed before commit'
-        if not tiff: os.replace(astage,acr)
+        before_commit()
+        if not embedded: os.replace(astage,acr)
         try: os.replace(stage,raw)
         except Exception:
-            if not tiff:
+            if not embedded:
                 restore=raw.parent/('.maskmlx-restore-'+acr.name);restore.write_bytes(old_a);os.replace(restore,acr)
             raise
         return backup
