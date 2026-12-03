@@ -22,6 +22,9 @@ htmlcov/
 /lifecycle
 *.dSYM/
 
+# Local user documentation
+/README.local.md
+
 # Runtime data, private research and recovery backups
 /run/
 /research/
