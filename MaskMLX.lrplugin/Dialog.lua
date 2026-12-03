@@ -182,7 +182,15 @@ LrTasks.startAsyncTask(function()
           local current=cat:getTargetPhoto()
           -- Snapshot the current catalog state before writing external metadata.
           local names={}; local count=0; local oldIDs={}
-          assert(LrTasks.execute(quote(root..'/.venv/bin/python')..' '..quote(root..'/photo_support.py')..' backup '..quote(path)..' '..quote(requestToken))==0,'Cannot safely back up image metadata; no mask created')
+          local backupLog=root..'/run/backup-'..requestToken..'.log'
+          local backupCode=LrTasks.execute(quote(root..'/.venv/bin/python')..' '..quote(root..'/photo_support.py')..' backup '..quote(path)..' '..quote(requestToken)..' > '..quote(backupLog)..' 2>&1')
+          local backupDetail=read(backupLog)
+          if backupCode~=0 then
+            local detail=(backupDetail or ''):gsub('%s+$','')
+            log('Metadata backup failed: '..detail)
+            error('Cannot safely back up image metadata; no mask created'..(detail~='' and (': '..detail:sub(1,500)) or (' (exit '..tostring(backupCode)..')')),0)
+          end
+          LrTasks.pcall(function() LrFileUtils.delete(backupLog) end)
           requireActive()
           enterDevelop()
           requireActive()

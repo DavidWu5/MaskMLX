@@ -11,6 +11,40 @@ def has_embedded_metadata(raw):
 def sidecars(raw):
     raw=Path(raw)
     return raw.with_suffix('.xmp'),raw.with_suffix('.acr')
+def _safe_jpeg_companion(path):
+    """Only a normal JPEG without Camera Raw metadata can share a RAW stem.
+
+    JPEGs store XMP internally, but can use the same external ACR filename
+    for native raster masks. Never permit a companion with Camera Raw edits,
+    ambiguous extended XMP, or metadata we cannot inspect.
+    """
+    if path.is_symlink() or not path.is_file() or path.suffix.lower() not in ('.jpg','.jpeg'):
+        return False
+    from rendered_metadata import exif
+    from lxml import etree as ET
+    try:
+        if exif('-s3','-FileType',path).strip()!=b'JPEG':
+            return False
+        if exif('-s3','-HasExtendedXMP',path).strip():
+            return False
+        packet=exif('-b','-XMP',path)
+        if not packet.strip():
+            return True
+        root=ET.fromstring(packet,parser=ET.XMLParser(resolve_entities=False,no_network=True))
+        for element in root.iter():
+            if not isinstance(element.tag,str):
+                continue
+            for name in (element.tag,*element.attrib):
+                q=ET.QName(name)
+                namespace=(q.namespace or '').casefold()
+                local=q.localname.casefold()
+                if 'camera-raw' in namespace or any(word in local for word in ('mask','sidecar','extendedxmp','acr')):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def validate(raw):
     raw = Path(raw)
     if has_embedded_metadata(raw) and raw.is_symlink():
@@ -23,7 +57,11 @@ def validate(raw):
     for p in sidecars(raw):
         if p.is_symlink() or (p.exists() and (not p.is_file() or not os.access(p,os.W_OK))): raise ValueError('Unsafe or read-only sidecar: '+p.name)
     siblings=[p for p in raw.parent.iterdir() if p.stem.casefold()==raw.stem.casefold() and p.suffix.lower() in RAW_EXT|{'.dng','.jpg','.jpeg','.tif','.tiff','.psd','.png','.heic'} and p!=raw]
-    if siblings: raise ValueError('Ambiguous same-stem image sidecars')
+    if siblings:
+        safe_pair=(raw.suffix.lower() in RAW_EXT and len(siblings)==1
+                   and _safe_jpeg_companion(siblings[0]))
+        if not safe_pair:
+            raise ValueError('Ambiguous same-stem image sidecars: '+', '.join(p.name for p in siblings)+'. Move the companion image to a separate folder before masking.')
     return raw
 def signature(p):
     st=p.stat();return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns]

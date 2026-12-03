@@ -140,6 +140,7 @@ def apply_demo(raw,bitmap,name,expected_count=None,temporary_name=None,expected_
         if old_a is not None: (stage/'old.acr').write_bytes(old_a)
         assert expected_raw is None or signature(raw)==expected_raw,'RAW changed before commit'
         assert (acr.read_bytes() if acr.exists() else None)==old_a and xmp.read_bytes()==old_x,'Sidecars changed; abort'
+        validate(raw)  # Recheck companion metadata before committing shared sidecars.
         # Cancellation is checked after staging, before either original changes.
         # Once the two-file commit starts, finish it or restore the first file.
         before_commit()

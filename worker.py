@@ -58,13 +58,29 @@ def decode_image(path, *, half_size, with_native_size=False):
         if all(abs(2*d-n)<=1 for d,n in zip(image.size,candidate)):
             native_size=candidate
     if sizes.crop_width > 0 and sizes.crop_height > 0:
+        crop_size=(sizes.crop_width,sizes.crop_height)
+        active_size=(sizes.width,sizes.height)
+        # LibRaw may already have applied the camera crop. The reported crop
+        # origin can still be in sensor coordinates, even when the decoded
+        # active area is exactly the intended crop. Do not crop it twice.
+        origin=(sizes.crop_left_margin,sizes.crop_top_margin)
+        if (crop_size==active_size and native_size==active_size
+                and origin in ((0,0),(sizes.left_margin,sizes.top_margin))):
+            return (image,native_size) if with_native_size else image
         scale_x = image.width / sizes.width
         scale_y = image.height / sizes.height
         left, top = sizes.crop_left_margin, sizes.crop_top_margin
+        def valid_origin(x,y):
+            return (0<=x<x+sizes.crop_width<=sizes.width
+                    and 0<=y<y+sizes.crop_height<=sizes.height)
+        sensor_origin=(left-sizes.left_margin,top-sizes.top_margin)
+        # Preserve the established coordinate convention for ambiguous crops
+        # (both interpretations fit). For an unambiguous sensor-relative crop
+        # use its active-area coordinates regardless of file format.
         if path.suffix.lower() == '.dng':
-            # LibRaw gives sensor coordinates; postprocess starts at the active area.
-            left -= sizes.left_margin
-            top -= sizes.top_margin
+            left,top=sensor_origin
+        elif not valid_origin(left,top) and valid_origin(*sensor_origin):
+            left,top=sensor_origin
         box = (
             round(left * scale_x),
             round(top * scale_y),
@@ -90,14 +106,27 @@ def decode_image(path, *, half_size, with_native_size=False):
     return (image,native_size) if with_native_size else image
 
 
-def decode_processing_image(path, percent):
-    from processing_resolution import resize_processing, scaled_size
+def decode_processing_image(path, percent, *, progress=lambda message:None):
+    from processing_resolution import resize_processing, scaled_size, verified_half_rounding
     # LibRaw half-size is safe for the requested resolution up to 50% only
     # when the reported native geometry agrees with the decoded image.
-    image,native=decode_image(path,half_size=percent<=50,with_native_size=True)
-    if native is None or any(a>b for a,b in zip(scaled_size(native,percent),image.size)):
+    half=percent<=50
+    started=time.perf_counter()
+    progress('Decoding reduced-resolution image' if half else 'Decoding full-resolution image')
+    image,native=decode_image(path,half_size=half,with_native_size=True)
+    print(f'Image decode ({"half" if half else "full"}): {time.perf_counter()-started:.3f}s; decoded {image.size}; native {native}',flush=True)
+    rounding=half and verified_half_rounding(image.size,native,percent)
+    if native is None or (not rounding and any(a>b for a,b in zip(scaled_size(native,percent),image.size))):
+        rounding=False
+        progress('Decoding full-resolution image (geometry fallback)')
+        started=time.perf_counter()
         image,native=decode_image(path,half_size=False,with_native_size=True)
-    return resize_processing(image,native,percent),native
+        print(f'Image decode fallback: {time.perf_counter()-started:.3f}s',flush=True)
+    progress(f'Resizing image to {percent}%')
+    started=time.perf_counter()
+    result=resize_processing(image,native,percent,allow_half_rounding=rounding)
+    print(f'Image resize: {time.perf_counter()-started:.3f}s; {result.size}',flush=True)
+    return result,native
 
 def orient_image(image, orientation):
     from PIL import Image
@@ -117,8 +146,7 @@ def main():
     status('LOADING','Loading SAM 3 MLX (first run downloads weights)')
     import numpy as np, mlx.core as mx
     from PIL import Image
-    from sam3 import build_sam3_image_model
-    from sam3.model.sam3_image_processor import Sam3Processor
+    from sam_backend import build_processors
     from encoder import TEMPLATES,apply_demo,read_metadata
     from photo_support import validate,signature,debug_dir,is_rendered,has_embedded_metadata
     from prompt_ops import parse_prompt, evaluate, combine_probabilities
@@ -128,7 +156,8 @@ def main():
     (RUN/'picker-worker.txt').write_text(str(os.getpid()))
     (RUN/'request-worker.txt').write_text(str(os.getpid()))
     (RUN/'resolution-worker.txt').write_text(str(os.getpid()))
-    m=build_sam3_image_model(); p=Sam3Processor(m,confidence_threshold=0.35)
+    p,local_p,backend_label=build_processors()
+    print("SAM backend:",backend_label,flush=True)
     cached_path=None; cached_signature=None; cached=None; im=None; highres=None; fullres=None; matte=None; base_matte=None; status('READY','Model ready — local GPU')
     cached_input = None
     crop_cache=CropEmbeddingCache(max_bytes=int(os.environ.get("MASKMLX_CROP_CACHE_MB","1536"))*1024**2)
@@ -221,7 +250,7 @@ def main():
                 with Image.open(raw) as image:
                     orientation=int(image.getexif().get(274,orientation))
             key=(raw_sig,orientation,resolution)
-            crop_cache.set_scope((raw,orientation))
+            crop_cache.set_scope((raw,orientation,backend_label))
             if cached_path!=raw or cached_signature!=key:
                 status('BUSY','Preparing image and encoding')
                 check_active()
@@ -230,7 +259,7 @@ def main():
                     # At reduced HD settings every downstream stage receives
                     # the same scaled source, including the local SAM crops.
                     status('BUSY',f'Preparing {resolution}% processing image')
-                    scaled,native_size=decode_processing_image(raw,resolution)
+                    scaled,native_size=decode_processing_image(raw,resolution,progress=lambda msg:status("BUSY",msg))
                     next_fullres=orient_image(scaled,orientation)
                     next_image=next_fullres.copy()
                     print(f'HD processing resolution: {resolution}% of {native_size}, oriented {next_fullres.size}',flush=True)
@@ -248,6 +277,7 @@ def main():
                 model_input = (next_image.size, orientation, hashlib.sha256(next_image.tobytes()).digest())
                 if cached_path != raw or cached_input != model_input:
                     check_active()
+                    status("BUSY","Encoding global SAM image")
                     cached = p.set_image(next_image)
                     cached_input = model_input
                 else:
@@ -326,11 +356,11 @@ def main():
                         budget=remaining//(len(terms)-i)
                         def infer_crop(crop):
                             check_active()
-                            local_state,hit=crop_cache.get(crop,p.set_image)
+                            local_state,hit=crop_cache.get(crop,local_p.set_image)
                             check_active()
                             if hit: print("Local SAM crop embedding cache hit",flush=True)
                             try:
-                                result=p.set_text_prompt(term,local_state)
+                                result=local_p.set_text_prompt(term,local_state)
                                 mx.eval(result['mask_logits'],result['scores'])
                                 check_active()
                                 scores=np.asarray(result['scores'])
@@ -338,7 +368,7 @@ def main():
                                 return list(zip(maps,scores))
                             finally:
                                 # Prompt containers are isolated from cached image features.
-                                p.reset_all_prompts(local_state)
+                                local_p.reset_all_prompts(local_state)
                         concept_masks[term],probabilities[term],stats=refine_local(
                             fullres,concept_masks[term],probabilities[term],infer_crop,
                             budget=budget,progressive=progressive,check_active=check_active,

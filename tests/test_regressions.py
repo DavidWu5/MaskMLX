@@ -103,6 +103,48 @@ class MetadataTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_template(Path('unused'),1,'Mask 2')
 
+    def test_raw_jpeg_pair_requires_unambiguous_companion_metadata(self):
+        from photo_support import validate,backup_before_save
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            raw=root/'photo.ARW';raw.write_bytes(b'raw placeholder')
+            jpg=root/'photo.JPG';Image.new('RGB',(8,6)).save(jpg)
+            before=(raw.read_bytes(),jpg.read_bytes())
+            with patch('photo_support.ROOT',root):
+                self.assertEqual(validate(raw),raw.resolve())
+                backup=backup_before_save(raw,'123-456')
+                self.assertTrue((backup/'manifest.json').is_file())
+            self.assertEqual((raw.read_bytes(),jpg.read_bytes()),before)
+            with self.assertRaisesRegex(ValueError,'Ambiguous same-stem'):
+                validate(jpg)
+            # A companion edited in Camera Raw could reference the shared ACR.
+            from rendered_metadata import exif
+            packet=root/'packet.xml'
+            packet.write_text('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasSettings="True"/></rdf:RDF></x:xmpmeta>')
+            exif('-overwrite_original','-XMP<='+str(packet),jpg)
+            with self.assertRaisesRegex(ValueError,'Ambiguous same-stem'):
+                validate(raw)
+
+    def test_raw_jpeg_companion_rechecked_before_commit(self):
+        acr,xmp,_,_=template()
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);raw=root/'test.arw';raw.write_bytes(b'raw')
+            jpg=raw.with_suffix('.jpg');Image.new('RGB',(8,6)).save(jpg)
+            raw.with_suffix('.acr').write_bytes(acr)
+            raw.with_suffix('.xmp').write_bytes(xmp)
+            from rendered_metadata import exif
+            def prepare(*args,**kwargs):
+                # Simulate the companion acquiring Camera Raw settings after initial validation.
+                packet=root/'packet.xml'
+                packet.write_text('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasSettings="True"/></rdf:RDF></x:xmpmeta>')
+                exif('-overwrite_original','-XMP<='+str(packet),jpg)
+                return b'new acr',b'new xmp','id'
+            with patch.object(encoder,'ROOT',root),patch.object(encoder,'prepare',side_effect=prepare):
+                with self.assertRaisesRegex(ValueError,'Ambiguous same-stem'):
+                    encoder.apply_demo(raw,Image.new('L',(2,2)),'new',temporary_name='Mask 1')
+            self.assertEqual(raw.with_suffix('.acr').read_bytes(),acr)
+            self.assertEqual(raw.with_suffix('.xmp').read_bytes(),xmp)
+
     def test_tiff_pixel_preservation(self):
         _,xmp,_,_ = template()
         image = Image.new('RGB',(8,6),(11,22,33))

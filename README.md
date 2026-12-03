@@ -4,7 +4,7 @@ MaskMLX brings text-prompt masking to Adobe Lightroom Classic on Apple Silicon. 
 
 ## How it works
 
-1. **Segmentation:** SAM 3, running on MLX, identifies the regions matching the text prompt. Multiple regions can be combined or excluded using compound prompts. In HD mode, adaptive local segmentation reruns the same requested concepts on overlapping, higher-resolution image crops before matting. Crop locations are chosen from the global mask boundaries and membership uncertainty, not subject names. Local predictions must overlap the original selection; confidence and crop-edge weighting govern fusion.
+1. **Segmentation:** MedMLX SAM 3 (BF16 backbone/detector, FP32 mask head), running on MLX, identifies the regions matching the text prompt. Multiple regions can be combined or excluded using compound prompts. In HD mode, adaptive local segmentation reruns the same requested concepts on overlapping, higher-resolution image crops before matting. Crop locations are chosen from the global mask boundaries and membership uncertainty, not subject names. Local predictions must overlap the original selection; confidence and crop-edge weighting govern fusion.
 2. **Edge refinement:** In HD mode, ViTMatte refines uncertain boundaries using full-resolution image tiles. An adaptive trimap uses segmentation confidence, local object size and image detail to preserve solid surfaces while recovering fine edges. HD mode uses the same image-adaptive refinement for every concept, including thin structures and intricate boundaries. It does not use category-specific prompt expansion or recovery rules.
 3. **Lightroom integration:** MaskMLX encodes the mask into Lightroom's native mask metadata using lossless JPEG XL, then reloads it as an editable mask. Existing adjustments are preserved, and the original image pixels are not rewritten.
 
@@ -12,9 +12,15 @@ All inference runs locally on the Mac's GPU, without sending photographs to an e
 
 ### HD processing resolution
 
-The full plugin dialog and HD quick prompt have a persistent 20–100% resolution slider. The percentage refers to the image width and height, not the pixel count: 50% uses one quarter of the pixels and 20% uses one twenty-fifth. At 100%, HD follows the original native-resolution processing path. Lower values scale the image before global SAM input preparation, local crop inference and tiled ViTMatte. For conventional RAW geometry at 50% or below, LibRaw can decode at half size directly; if the half-size geometry cannot be verified, the worker falls back to full decoding before resizing. Fast and Compare (Base) keep their existing behavior.
+The full plugin dialog and HD quick prompt have a persistent 20–100% resolution slider. The percentage refers to the image width and height, not the pixel count: 50% uses one quarter of the pixels and 20% uses one twenty-fifth. At 100%, HD follows the original native-resolution processing path. Lower values scale the image before global SAM input preparation, local crop inference and tiled ViTMatte. For conventional RAW geometry at 50% or below, LibRaw can decode at half size directly. Already-cropped active sensor areas are recognized without cropping them again. Unambiguous sensor-relative crop coordinates are normalized to the active area; existing coordinate conventions are retained when both interpretations fit. A verified one-pixel rounding difference at 50% is resampled to the exact target size instead of triggering another RAW decode. If the half-size geometry cannot be verified, the worker falls back to full decoding before resizing. Fast and Compare (Base) keep their existing behavior.
 
-The final alpha is resized once to Lightroom's required native mask raster during lossless encoding; original image pixels and dimensions do not change. Lower resolution can reduce RAW decoding, memory use and matting work but cannot recover fine details lost during downsampling. SAM's fixed-size neural input also means the runtime does not scale directly with pixel count. Settings persist across dialogs, and the benchmark log records the requested resolution. The private `last-alpha.png` debug image reflects the actual HD processing resolution.
+The final alpha is resized once to Lightroom's required native mask raster during lossless encoding; original image pixels and dimensions do not change. Lower resolution can reduce RAW decoding, memory use and matting work but cannot recover fine details lost during downsampling. SAM's neural input sizes are independent of this slider, so runtime does not scale directly with pixel count. Settings persist across dialogs, and the benchmark log records the requested resolution. The private `last-alpha.png` debug image reflects the actual HD processing resolution.
+
+### MedMLX SAM 3 backend
+
+The default backend uses `sam3-mlx==0.4.2` from [MedMLX](https://github.com/MedMLX/sam3-mlx), with mixed BF16 precision, a 1008-pixel global encoder and a 756-pixel local encoder. Both processors share the same model weights. The existing pinned SAM 3 image checkpoint is reused from the Hugging Face cache. The adapter preserves per-instance scores, binary masks and FP32 membership probabilities; the crop cache is isolated by backend and encoder configuration. All inference remains local.
+
+The local encoder resolution is independent of the HD image-processing slider. The default 756 is provisional, based on two real-photo benchmarks, and not a claim of equal quality on every image. Launch the worker with `MASKMLX_LOCAL_SAM_RESOLUTION=1008` for full local encoder resolution, or choose 672, 504 or 336 for experiments. `MASKMLX_SAM_PRECISION=fp32` and `MASKMLX_SAM_COMPILE=1` are optional comparison settings (compilation is off by default). `MASKMLX_SAM_BACKEND=legacy` selects the previous implementation. Changes require a worker restart. The dependency set pins Transformers 5.24.1 and Hugging Face Hub 1.33.0 for compatibility with the MedMLX shared runtime.
 
 ### Adaptive local segmentation (HD)
 
@@ -66,6 +72,24 @@ The benchmark submitted `people in foreground` on a fresh 1200 × 799 copy of th
 
 SAM 3 startup took 3.21 s with cached weights and is measured separately. The first HD run includes ViTMatte startup. These measurements predate adaptive local SAM inference and embedding reuse across JPEG metadata saves; the updated HD mode adds up to six SAM crop inferences. On a repeat prompt for the same photo, the worker now reuses its embedding when the oriented SAM input pixels and dimensions still match.
 
+### Reduced-resolution RAW preparation
+
+A 39.8 MP RAF at 30% previously spent 14.84 s preparing the image because an already-applied camera crop caused the geometry check to request a redundant full decode. The corrected path measured 1.13 s on the same photograph (about 13.1× faster for RAW preparation). A separate real-model comparison using the bridge prompt measured 10.85 s for half decode through matting, versus 22.57 s with full decode followed by resizing; the final thresholded alpha IoU was 98.91%. These results exclude Lightroom integration and are not ground-truth accuracy measurements. Preparation progress now distinguishes decoding, geometry fallback, resizing and global SAM encoding.
+
+### MedMLX conversion benchmark
+
+On the M3 Pro, two real photographs were evaluated with cold crop embeddings and the same adaptive six-crop pipeline. Global segmentation remains at 1008 in all cases. These timings cover crop planning, local inference, and fusion only; they exclude model loading, RAW decoding, matting, and Lightroom injection.
+
+| Local backend / encoder | Sky | People |
+| --- | ---: | ---: |
+| Legacy 1008 | 11.49 s | 11.47 s |
+| MedMLX BF16 1008 | 11.87 s | 10.04 s |
+| MedMLX BF16 756 (default) | 8.50 s | 6.72 s |
+| MedMLX BF16 504 | 4.02 s | 3.14 s |
+| MedMLX BF16 336 | 2.09 s | 1.31 s |
+
+At 756, the final binary masks had 99.44% (sky) and 98.31% (people) IoU with the previous implementation, and 99.55% and 98.64% with MedMLX at 1008. The 336 setting had more mask erosion, so it is not the default. IoU here measures agreement with another model output, not accuracy against annotated ground truth. The small sample does not establish general quality equivalence. Previous performance benchmarks below predate this conversion.
+
 ### Local SAM cache benchmark
 
 On the same M3 Pro, a six-crop HD segmentation experiment on a 24 MP DNG measured 11.89 s for cold local inference and 2.86 s for repeated local inference with all six crop embeddings reused (4.16× faster for this stage). The six cached feature states occupied 1,275.8 MiB of logical tensor memory; the binary mask and confidence map were bit-identical. Timing covers crop planning, local inference and fusion, not full RAW decoding, ViTMatte or Lightroom integration. Progressive inference executed three of four planned crops in a separate two-instance selection test, producing the same mask and confidence map as the complete budget. The six-crop DNG test still needed all six; savings depend on the scene and prompt.
@@ -111,6 +135,8 @@ Enable MaskMLX in Lightroom's **File → Plug-in Manager** if necessary. If repl
 4. Click **Generate mask** or press **Return** in the quick prompt.
 
 Model weights download on first use. Inference runs locally. Models start manually and stop when Lightroom quits.
+
+A RAW with one same-stem JPEG companion is supported only when the JPEG has no Camera Raw or ambiguous mask/sidecar metadata. The companion is rechecked before committing the RAW sidecars. Masking the companion JPEG itself, or a RAW whose companion has Camera Raw edits, requires separating the files to avoid sharing an ACR raster sidecar. The backup dialog reports the specific validation error when a request is refused.
 
 ### Quick shortcut
 
