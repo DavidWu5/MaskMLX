@@ -157,6 +157,23 @@ def main():
     (RUN/'request-worker.txt').write_text(str(os.getpid()))
     (RUN/'resolution-worker.txt').write_text(str(os.getpid()))
     p,local_p,backend_label=build_processors()
+    local_backend=os.environ.get('MASKMLX_LOCAL_BACKEND','auto')
+    if local_backend not in ('auto','medmlx','apple'):
+        raise ValueError('MASKMLX_LOCAL_BACKEND must be auto, medmlx or apple')
+    apple_runner=None
+    if local_backend!='medmlx':
+        import atexit
+        from apple_sam3 import AppleSAM3Runner
+        try:
+            apple_runner=AppleSAM3Runner(ROOT,log_dir=RUN)
+        except FileNotFoundError as exc:
+            if local_backend=='apple':
+                raise
+            print('Apple SAM 3 Lite not installed; using existing MedMLX local backend:',exc,flush=True)
+        if apple_runner is not None:
+            atexit.register(apple_runner.close)
+            backend_label=backend_label.rsplit('-local',1)[0]+'-local-apple-coreai336'
+            print('Local crop backend: Apple SAM 3 Lite, Core AI (preferred Neural Engine; placement is runtime-dependent)',flush=True)
     print("SAM backend:",backend_label,flush=True)
     cached_path=None; cached_signature=None; cached=None; im=None; highres=None; fullres=None; matte=None; base_matte=None; status('READY','Model ready — local GPU')
     cached_input = None
@@ -171,6 +188,7 @@ def main():
                 except subprocess.TimeoutExpired: save_helper.kill(); save_helper.wait()
             for name in ('job.txt','confirm-request.txt','stop-request.txt'):
                 (RUN/name).unlink(missing_ok=True)
+            if apple_runner is not None: apple_runner.close()
             status('OFFLINE','Model stopped')
             # Only remove our own PID file. No metadata writes follow this.
             try:
@@ -251,6 +269,7 @@ def main():
                     orientation=int(image.getexif().get(274,orientation))
             key=(raw_sig,orientation,resolution)
             crop_cache.set_scope((raw,orientation,backend_label))
+            if apple_runner is not None: apple_runner.set_scope((raw,orientation,backend_label))
             if cached_path!=raw or cached_signature!=key:
                 status('BUSY','Preparing image and encoding')
                 check_active()
@@ -336,7 +355,9 @@ def main():
             check_active()
             if not np.any(combined):
                 complete('NONE','Mask is empty after combining; no files changed'); continue
+            global_prior=None
             if quality=='hd':
+                global_prior=combined.copy()
                 # The global masks stay available for inspection, and local
                 # crops never mutate the cached global SAM image embedding.
                 Image.fromarray(combined.astype('uint8')*255).save(debug/'last-global-mask.png')
@@ -356,6 +377,16 @@ def main():
                         budget=remaining//(len(terms)-i)
                         def infer_crop(crop):
                             check_active()
+                            if apple_runner is not None:
+                                if apple_runner.proc is None or apple_runner.proc.poll() is not None:
+                                    status('BUSY','Loading Apple SAM 3 Lite (Core AI)')
+                                    apple_runner.start(check_active)
+                                    status('BUSY','Local SAM crop inference')
+                                started=time.perf_counter()
+                                predictions=apple_runner.infer(crop,term,check_active)
+                                elapsed=time.perf_counter()-started
+                                print(f'Apple SAM 3 Lite 336: {elapsed:.3f}s (native {apple_runner.last_seconds:.3f}s), {len(predictions)} instances',apple_runner.last_timing,flush=True)
+                                return predictions
                             local_state,hit=crop_cache.get(crop,local_p.set_image)
                             check_active()
                             if hit: print("Local SAM crop embedding cache hit",flush=True)
@@ -375,9 +406,10 @@ def main():
                             progress=lambda msg:status('BUSY',msg))
                         remaining-=stats['executed']
                         print('Local SAM:',term,stats,flush=True)
-                    print('Local SAM cache:',{'hits':crop_cache.hits-cache_before[0],
-                          'misses':crop_cache.misses-cache_before[1],'entries':len(crop_cache.entries),
-                          'MiB':round(crop_cache.bytes/1024**2,1)},flush=True)
+                    if apple_runner is None:
+                        print('Local SAM cache:',{'hits':crop_cache.hits-cache_before[0],
+                              'misses':crop_cache.misses-cache_before[1],'entries':len(crop_cache.entries),
+                              'MiB':round(crop_cache.bytes/1024**2,1)},flush=True)
                     # Apply requested Boolean operations after per-concept
                     # fusion, so exclusions are not overwritten by refinement.
                     combined,_,missing=evaluate(plan,lambda term:(concept_masks[term],1))
@@ -418,6 +450,12 @@ def main():
                 status('BUSY','Refining uncertain regions')
                 check_active()
                 kwargs={'progress':lambda message: tile_progress(message, check_active)} if quality=='hd' else {}
+                if quality=='hd':
+                    # Do not expand beyond explicit exclusions or a user-selected
+                    # subset of instances. The original trimap remains available.
+                    kwargs.update(prior=(~global_prior if plan.invert else global_prior),
+                                  structure=not (plan.exclude or picked_subset),
+                                  check_active=check_active)
                 mask=refiner.refine(source,foreground,foreground_prob,debug_dir=debug,**kwargs)
                 check_active()
                 if plan.invert: mask=Image.fromarray(255-np.asarray(mask))

@@ -75,13 +75,24 @@ class TiledMatte:
             self.device='cpu'; self.model.to('cpu'); self.torch.mps.empty_cache(); a=infer()
         if not np.isfinite(a).all(): raise RuntimeError('Invalid tile alpha')
         return np.clip(a,0,1)
-    def refine(self,image,binary,probability=None,debug_dir=None,progress=lambda _:None):
+    def refine(self,image,binary,probability=None,debug_dir=None,progress=lambda _:None,prior=None,structure=True,check_active=lambda:None):
         w,h=image.size
         # Global semantic trimap at native Adobe mask scale, then native RAW
         # pixels for each patch. Avoid full-resolution distance-transform RAM.
         guide=image.copy(); guide.thumbnail((2880,2880),Image.Resampling.LANCZOS)
         _,tri,stats=make_trimap(binary,guide.size,probability,image=guide)
         tri=np.asarray(Image.fromarray(tri).resize((w,h),Image.Resampling.NEAREST))
+        support=None
+        if structure:
+            from structure_trimap import expand_structure
+            progress('Analyzing fine image structures')
+            started=time.perf_counter()
+            tri,support,detail=expand_structure(image,tri,binary,prior,check_active=check_active)
+            self.report(f'Structure trimap: {detail}; {time.perf_counter()-started:.3f}s')
+            if debug_dir is not None:
+                Image.fromarray(support.astype(np.uint8)*255).save(debug_dir/'last-structure-support.png')
+        elif debug_dir is not None:
+            (debug_dir/'last-structure-support.png').unlink(missing_ok=True)
         unknown=tri==128
         if debug_dir is not None: Image.fromarray(tri).save(debug_dir/'last-trimap.png')
         tplan=time.perf_counter()
@@ -89,7 +100,7 @@ class TiledMatte:
         self.report(f'Tile planner: {plan_stats}; {time.perf_counter()-tplan:.3f}s')
         self.report(f'Tiled trimap {stats}; native {w}x{h}; {len(tiles)} tiles, unknown {np.count_nonzero(unknown)}')
         out=self.render_tiles(image,tri,tiles,progress)
-        return Image.fromarray(constrain_alpha(np.asarray(out),tri,binary))
+        return Image.fromarray(constrain_alpha(np.asarray(out),tri,binary,structure_support=support))
     def render_tiles(self,image,tri,tiles,progress=lambda _:None):
         w,h=image.size
         unknown=tri==128

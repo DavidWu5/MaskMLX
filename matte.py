@@ -75,7 +75,7 @@ def make_trimap(binary, size, probability=None, image=None):
            'interior_seeds_released':released,'exterior_detail_released':detail_pixels}
     return mask,trimap,stats
 
-def constrain_alpha(alpha,trimap,binary):
+def constrain_alpha(alpha,trimap,binary,structure_support=None):
     """Reject unsupported low-amplitude halos outside the semantic boundary.
     Hard labels are immutable; stronger changes in image-supported unknown
     areas remain possible. No global feathering or sharpening.
@@ -86,6 +86,11 @@ def constrain_alpha(alpha,trimap,binary):
     # A small continuous dead-zone removes weak spill without clipping real
     # high-opacity recovered structures. Preserve partial alpha elsewhere.
     ext=unknown&~m; interior=unknown&m
+    if structure_support is not None:
+        if structure_support.shape!=out.shape:raise ValueError('Invalid structural support dimensions')
+        # Preserve partial opacity on supported structures, not on their
+        # surrounding unknown halo. All hard trimap labels remain immutable.
+        ext &= ~structure_support
     v=out[ext].astype(np.float32)
     out[ext]=np.rint(np.clip((v-12)*255/243,0,255)).astype(np.uint8)
     v=out[interior].astype(np.float32)
