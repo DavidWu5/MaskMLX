@@ -126,7 +126,7 @@ def _window(box,shape):
     return ramp(b-y,y==0,b==h)[:,None]*ramp(r-x,x==0,r==w)[None,:]
 
 
-def refine_local(source, mask, probability, infer, *, budget=6, progressive=True, check_active=lambda:None, progress=lambda _:None):
+def refine_local(source, mask, probability, infer, *, budget=6, progressive=True, check_active=lambda:None, progress=lambda _:None, evidence=None):
     """Refine one concept with local SAM predictions, using conservative fusion.
 
     'infer' takes one cropped RGB image and returns (pixel membership, instance
@@ -140,6 +140,8 @@ def refine_local(source, mask, probability, infer, *, budget=6, progressive=True
     stats={'planned':len(crops),'executed':0,'accepted':0,'added':0,'removed':0,'stop':'budget'}
     if not crops:
         stats['stop']='no-crops'
+        if evidence is not None:
+            evidence.update(probability=probability.copy(),coverage=np.zeros_like(mask),conflict=np.zeros_like(mask))
         return mask,probability,stats
     if progressive:
         # Sample both scales early. Retain the planner's priority within each.
@@ -220,6 +222,10 @@ def refine_local(source, mask, probability, infer, *, budget=6, progressive=True
                     break
     local=np.divide(total,weights,out=np.zeros_like(total),where=weights>0)
     valid=corridor&(weights>=.35)
+    if evidence is not None:
+        evidence.update(probability=local,coverage=valid,
+                        conflict=valid&(((positive>0)&(negative>0))|
+                                        ((local>=.55)&~mask)|((local<=.45)&mask)))
     # A local miss can be crop-context failure. Strongly confident global
     # interiors/exteriors need independent corroboration before being changed.
     add=valid&~mask&(local>=.55)&((probability>=.15)|(positive>=2))

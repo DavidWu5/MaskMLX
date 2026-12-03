@@ -228,13 +228,14 @@ class GeneralPipelineTests(unittest.TestCase):
             np.testing.assert_array_equal(result,~binary)
 
     def test_trimap_preserves_cores_and_disconnected_components(self):
-        from matte import make_trimap, constrain_alpha
+        from trimap import generate
+        from trimap.constraints import constrain_alpha
         mask=np.zeros((100,100),bool)
         mask[20:70,20:70]=True
         mask[0,90]=True
         rgb=np.zeros((100,100,3),np.uint8)
         rgb[mask]=[210,120,50]
-        _, trimap, stats=make_trimap(mask,(100,100),mask.astype(np.float32),image=Image.fromarray(rgb))
+        trimap,support,stats=generate(Image.fromarray(rgb),mask,mask.astype(np.float32))
         self.assertEqual(trimap[45,45],255)
         self.assertEqual(trimap[90,90],0)
         self.assertEqual(trimap[0,90],255)
@@ -245,7 +246,7 @@ class GeneralPipelineTests(unittest.TestCase):
 
     def test_tiled_refinement_uses_general_trimap_and_preserves_hard_labels(self):
         from tiled_matte import TiledMatte
-        from matte import make_trimap
+        from trimap import generate
         mask=np.zeros((80,80),bool);mask[10:70,10:70]=True
         image=Image.new('RGB',(80,80),'gray')
         model=TiledMatte.__new__(TiledMatte)
@@ -254,7 +255,7 @@ class GeneralPipelineTests(unittest.TestCase):
         model.predict=lambda image,tri: np.full(tri.shape,.6,np.float32)
         progress=[]
         alpha=np.asarray(model.refine(image,mask,mask.astype(np.float32),progress=progress.append))
-        _,tri,_=make_trimap(mask,image.size,mask.astype(np.float32),image=image)
+        tri,_,_=generate(image,mask,mask.astype(np.float32))
         self.assertEqual(alpha.shape,mask.shape)
         self.assertTrue(progress)
         self.assertTrue(np.all(alpha[tri==255]==255))

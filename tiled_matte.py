@@ -2,7 +2,8 @@
 import time
 import numpy as np
 from PIL import Image
-from matte import make_trimap,constrain_alpha
+from trimap import generate
+from trimap.constraints import constrain_alpha
 from tile_planner import plan_adaptive
 
 def starts(length,tile,stride):
@@ -75,24 +76,15 @@ class TiledMatte:
             self.device='cpu'; self.model.to('cpu'); self.torch.mps.empty_cache(); a=infer()
         if not np.isfinite(a).all(): raise RuntimeError('Invalid tile alpha')
         return np.clip(a,0,1)
-    def refine(self,image,binary,probability=None,debug_dir=None,progress=lambda _:None,prior=None,structure=True,check_active=lambda:None):
+    def refine(self,image,binary,probability=None,debug_dir=None,progress=lambda _:None,*,check_active=lambda:None,evidence=None,protected_label=None):
         w,h=image.size
-        # Global semantic trimap at native Adobe mask scale, then native RAW
-        # pixels for each patch. Avoid full-resolution distance-transform RAM.
-        guide=image.copy(); guide.thumbnail((2880,2880),Image.Resampling.LANCZOS)
-        _,tri,stats=make_trimap(binary,guide.size,probability,image=guide)
-        tri=np.asarray(Image.fromarray(tri).resize((w,h),Image.Resampling.NEAREST))
-        support=None
-        if structure:
-            from structure_trimap import expand_structure
-            progress('Analyzing fine image structures')
-            started=time.perf_counter()
-            tri,support,detail=expand_structure(image,tri,binary,prior,check_active=check_active)
-            self.report(f'Structure trimap: {detail}; {time.perf_counter()-started:.3f}s')
-            if debug_dir is not None:
-                Image.fromarray(support.astype(np.uint8)*255).save(debug_dir/'last-structure-support.png')
-        elif debug_dir is not None:
-            (debug_dir/'last-structure-support.png').unlink(missing_ok=True)
+        progress('Generating evidence-driven trimap')
+        started=time.perf_counter()
+        tri,support,stats=generate(image,binary,probability,evidence,
+                                   protected_label=protected_label,check_active=check_active)
+        self.report(f'Evidence-driven trimap: {stats}; {time.perf_counter()-started:.3f}s')
+        if debug_dir is not None:
+            Image.fromarray(support.astype(np.uint8)*255).save(debug_dir/'last-structure-support.png')
         unknown=tri==128
         if debug_dir is not None: Image.fromarray(tri).save(debug_dir/'last-trimap.png')
         tplan=time.perf_counter()

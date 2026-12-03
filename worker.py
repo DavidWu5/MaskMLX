@@ -355,9 +355,11 @@ def main():
             check_active()
             if not np.any(combined):
                 complete('NONE','Mask is empty after combining; no files changed'); continue
-            global_prior=None
+            semantic_evidence=None
             if quality=='hd':
-                global_prior=combined.copy()
+                collect_evidence=not plan.exclude and not picked_subset
+                global_maps=probabilities.copy() if collect_evidence else {}
+                local_maps={}
                 # The global masks stay available for inspection, and local
                 # crops never mutate the cached global SAM image embedding.
                 Image.fromarray(combined.astype('uint8')*255).save(debug/'last-global-mask.png')
@@ -400,10 +402,12 @@ def main():
                             finally:
                                 # Prompt containers are isolated from cached image features.
                                 local_p.reset_all_prompts(local_state)
+                        local_evidence={} if collect_evidence else None
                         concept_masks[term],probabilities[term],stats=refine_local(
                             fullres,concept_masks[term],probabilities[term],infer_crop,
                             budget=budget,progressive=progressive,check_active=check_active,
-                            progress=lambda msg:status('BUSY',msg))
+                            progress=lambda msg:status('BUSY',msg),evidence=local_evidence)
+                        if collect_evidence:local_maps[term]=local_evidence
                         remaining-=stats['executed']
                         print('Local SAM:',term,stats,flush=True)
                     if apple_runner is None:
@@ -418,6 +422,11 @@ def main():
                     probability=combine_probabilities(plan,probabilities)
                 else:
                     print('Local SAM skipped: explicit match subset or more than six concepts',flush=True)
+                if collect_evidence:
+                    from trimap import combine_union
+                    # Both ordinary unions and explicit complements are
+                    # matted in the original positive polarity.
+                    semantic_evidence=combine_union(global_maps,local_maps)
                 check_active()
                 if not np.any(combined):
                     complete('NONE','Mask is empty after local segmentation; no files changed'); continue
@@ -441,7 +450,7 @@ def main():
                         from matte import MatteRefiner
                         base_matte=MatteRefiner(report=print)
                     refiner=base_matte; source=highres
-                status('BUSY','Building confidence-adaptive trimap')
+                status('BUSY','Building evidence-driven trimap')
                 Image.fromarray(np.rint(probability*255).astype('uint8')).save(debug/'last-probability.png')
                 # Explicit Boolean complements are refined in their original
                 # polarity, then inverted back. No concept changes matting.
@@ -449,13 +458,10 @@ def main():
                 foreground_prob=1.0-probability if plan.invert else probability
                 status('BUSY','Refining uncertain regions')
                 check_active()
-                kwargs={'progress':lambda message: tile_progress(message, check_active)} if quality=='hd' else {}
+                protected_label=(255 if plan.invert else 0) if (plan.exclude or picked_subset) else None
+                kwargs=dict(check_active=check_active,protected_label=protected_label,evidence=semantic_evidence)
                 if quality=='hd':
-                    # Do not expand beyond explicit exclusions or a user-selected
-                    # subset of instances. The original trimap remains available.
-                    kwargs.update(prior=(~global_prior if plan.invert else global_prior),
-                                  structure=not (plan.exclude or picked_subset),
-                                  check_active=check_active)
+                    kwargs['progress']=lambda message: tile_progress(message,check_active)
                 mask=refiner.refine(source,foreground,foreground_prob,debug_dir=debug,**kwargs)
                 check_active()
                 if plan.invert: mask=Image.fromarray(255-np.asarray(mask))

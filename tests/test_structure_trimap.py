@@ -1,8 +1,8 @@
 import unittest
 import numpy as np
 from PIL import Image,ImageDraw
-from structure_trimap import expand_structure
-from matte import constrain_alpha
+from trimap import generate
+from trimap.constraints import constrain_alpha
 
 
 class StructureTests(unittest.TestCase):
@@ -24,20 +24,19 @@ class StructureTests(unittest.TestCase):
         for light in (False,True):
             with self.subTest(light=light):
                 im,tri,mask=self.fixture(light)
-                out,support,stats=expand_structure(im,tri,mask)
-                self.assertGreater(stats['released'],0)
+                out,support,stats=generate(im,mask,mask.astype(np.float32))
+                self.assertGreater(stats['support'],0)
                 self.assertTrue(support[385:396,498:503].any())
                 self.assertEqual(out[375,555],0)
-                self.assertTrue(np.all(out[tri==255]==255))
-                self.assertTrue(np.all(out[tri==128]==128))
-                self.assertFalse(np.any((out==255)&(tri!=255)))
+                self.assertEqual(out[500,500],255)
+                self.assertFalse(np.any((out==255)&~mask))
                 self.assertTrue(np.all(out[support]==128))
                 self.assertFalse(np.any(out[:350]!=tri[:350]))
 
     def test_no_structure_in_flat_image(self):
         im,tri,mask=self.fixture()
-        out,support,stats=expand_structure(Image.new('RGB',im.size,'gray'),tri,mask,prior=np.ones_like(mask))
-        self.assertTrue(np.array_equal(out,tri))
+        out,support,stats=generate(Image.new('RGB',im.size,'gray'),mask,mask.astype(np.float32))
+        self.assertFalse(np.any((out==128)&(tri==0)))
         self.assertFalse(support.any())
 
     def test_alpha_preserves_faint_supported_details_and_hard_seeds(self):
@@ -51,7 +50,7 @@ class StructureTests(unittest.TestCase):
         im,tri,mask=self.fixture()
         def cancel():raise InterruptedError
         with self.assertRaises(InterruptedError):
-            expand_structure(im,tri,mask,check_active=cancel)
+            generate(im,mask,check_active=cancel)
 
 
 if __name__=='__main__':unittest.main()
